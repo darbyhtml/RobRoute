@@ -1,4 +1,4 @@
-//! Single-file native Windows 11 installer & uninstaller for RobRoute 1.1.
+//! Single-file native Windows 11 installer & uninstaller for RobRoute 2.0 (Midnight Aurora UI).
 //! Extracts RobRoute.exe, verified WinDivert.dll + WinDivert64.sys, and licenses into
 //! %LOCALAPPDATA%\Programs\RobRoute, creates Desktop & Start Menu shortcuts via native Win32 COM
 //! (zero hidden PowerShell), and registers Windows Uninstall entry.
@@ -44,13 +44,16 @@ use windows_sys::{
     core::GUID,
 };
 
-const WIDTH: i32 = 390;
-const HEIGHT: i32 = 370;
-const TEXT: u32 = 0xf2f6ff;
-const MUTE: u32 = 0x9caabd;
-const MINT: u32 = 0x56f5cc;
-const DARK: u32 = 0x08262a;
-const GOLD: u32 = 0xffbe6a;
+const WIDTH: i32 = 420;
+const HEIGHT: i32 = 390;
+const BG_BASE: u32 = 0x090c12;
+const TEXT: u32 = 0xf3f7ff;
+const MUTE: u32 = 0x8b9bb2;
+const SUBTLE: u32 = 0x5c6b82;
+const MINT: u32 = 0x52f6c8;
+const CYAN: u32 = 0x3ec0ff;
+const DARK: u32 = 0x062022;
+const GOLD: u32 = 0xffbf69;
 
 const WM_INSTALL_DONE: u32 = WM_APP + 2;
 
@@ -402,11 +405,37 @@ impl Ui {
         let mut bg = vec![0u32; (w * h) as usize];
         for py in 0..h {
             let v = (py as f32 + 0.5) / s;
-            let dy = (v - 140.) / 260.;
+            let dy_b = (v - 130.) / 300.;
             for px_x in 0..w {
                 let u = (px_x as f32 + 0.5) / s;
-                let dx = (u - 195.) / 260.;
-                bg[(py * w + px_x) as usize] = mix(0x0c101a, 0x13202e, 1. - dx * dx - dy * dy);
+                let dx_b = (u - 210.) / 280.;
+                let mut p = mix(
+                    BG_BASE,
+                    0x0e1420,
+                    (1. - (dx_b * dx_b + dy_b * dy_b) * 0.6).max(0.),
+                );
+                // Top Aurora ribbon + centered badge halo
+                let d_halo = ((u - 210.).powi(2) + (v - 102.).powi(2)).sqrt();
+                let gh = (1. - d_halo / 120.).max(0.);
+                let tint = mix(CYAN, MINT, ((u - 90.) / 240.).clamp(0., 1.));
+                p = mix(p, tint, gh * gh * 0.24);
+                let dy_a = v - 50.;
+                if dy_a > -34. && dy_a < 110. {
+                    let sy = if dy_a < 0. { 18. } else { 52. };
+                    let fy = (-((dy_a / sy).powi(2))).exp();
+                    let fx = (-(((u - 210.) / 125.).powi(2))).exp();
+                    p = mix(p, tint, fy * fx * 0.22);
+                }
+                let ld = (v - 50.).abs();
+                if ld < 1.1 {
+                    let fx = (-(((u - 210.) / 108.).powi(2))).exp();
+                    let lc = mix(0x161d2a, mix(tint, 0xe8fff8, 0.35), fx * 0.78);
+                    p = mix(p, lc, (1.0 - ld).clamp(0., 1.));
+                }
+                if px_x == 0 || py == 0 || px_x == w - 1 || py == h - 1 {
+                    p = 0x1c2434;
+                }
+                bg[(py * w + px_x) as usize] = p;
             }
         }
         unsafe {
@@ -431,8 +460,8 @@ impl Ui {
                 GetModuleHandleW(null()),
                 1usize as _,
                 IMAGE_ICON,
-                px(64),
-                px(64),
+                px(60),
+                px(60),
                 0,
             );
             Ok(Self {
@@ -466,11 +495,11 @@ impl Ui {
         (n as f32 / self.s).floor() as i32
     }
     fn hit(&self, lx: i32, ly: i32) -> Hit {
-        if self.stage != Stage::Installing && (344..=384).contains(&lx) && (10..=51).contains(&ly) {
+        if self.stage != Stage::Installing && (374..=408).contains(&lx) && (10..=44).contains(&ly) {
             Hit::Close
         } else if self.stage != Stage::Installing
-            && (40..=350).contains(&lx)
-            && (224..=278).contains(&ly)
+            && (40..=380).contains(&lx)
+            && (230..=282).contains(&ly)
         {
             Hit::Btn
         } else {
@@ -546,13 +575,14 @@ impl Ui {
             }
         }
     }
-    fn text(
+    fn text_align(
         &mut self,
         label: &str,
         area: (i32, i32, i32, i32),
         size: i32,
         weight: i32,
         rgb: u32,
+        align: u32,
     ) {
         let (x, y, w, h) = area;
         let label = wide(label);
@@ -571,9 +601,62 @@ impl Ui {
                 label.as_ptr(),
                 -1,
                 &mut rect,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
             SelectObject(self.dc, old);
+        }
+    }
+    fn text(
+        &mut self,
+        label: &str,
+        area: (i32, i32, i32, i32),
+        size: i32,
+        weight: i32,
+        rgb: u32,
+    ) {
+        self.text_align(label, area, size, weight, rgb, DT_CENTER);
+    }
+    fn glass_card(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        ft: u32,
+        fb: u32,
+        bt: u32,
+        bb: u32,
+    ) {
+        let s = self.s;
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) };
+        let lo = |v: f32| ((v * s) as i32 - 1).max(0);
+        let hi = |v: f32| (v * s) as i32 + 2;
+        let left = lo(x);
+        let right = hi(x + w).min(self.w);
+        let inv_h = 1.0 / h.max(1.0);
+        for py in lo(y)..hi(y + h).min(self.h) {
+            let v = (py as f32 + 0.5) / s;
+            let ty = ((v - y) * inv_h).clamp(0., 1.);
+            let frow = mix(ft, fb, ty);
+            let brow = mix(bt, bb, ty.powf(0.75));
+            let row = (py * self.w + left) as usize;
+            for dx in 0..(right - left) as usize {
+                let u = (left as f32 + dx as f32 + 0.5) / s;
+                let rx = (u - x - w * 0.5).abs() - w * 0.5 + r;
+                let ry = (v - y - h * 0.5).abs() - h * 0.5 + r;
+                let d = if rx > 0. && ry > 0. {
+                    (rx * rx + ry * ry).sqrt()
+                } else {
+                    rx.max(ry)
+                };
+                let outer = ((r - d) * s + 0.5).clamp(0., 1.);
+                if outer <= 0. {
+                    continue;
+                }
+                let inner = ((r - 1.1 - d) * s + 0.5).clamp(0., 1.);
+                px[row + dx] = mix(px[row + dx], mix(brow, frow, inner), outer);
+            }
         }
     }
     fn draw(&mut self, dc: HDC) {
@@ -583,56 +666,64 @@ impl Ui {
             px.copy_from_slice(&self.bg);
         }
         if self.hot == Hit::Close {
-            self.rect(347., 14., 34., 34., 10., 0xba3c56);
+            self.rect(375., 11., 32., 32., 9., 0xc43b57);
         }
         let close_col = if self.stage == Stage::Installing {
-            0x4c5a6d
+            0x455265
         } else {
             TEXT
         };
-        self.line((358.5, 25.5), (369.5, 36.5), 1.45, close_col);
-        self.line((358.5, 36.5), (369.5, 25.5), 1.45, close_col);
-        let btn_col = if self.stage == Stage::Installing {
-            0x224b46
+        self.line((386., 22.), (396., 32.), 1.45, close_col);
+        self.line((386., 32.), (396., 22.), 1.45, close_col);
+
+        // Frosted icon badge
+        self.glass_card(174., 66., 72., 72., 20., 0x152732, 0x0d1722, 0x3ba89a, 0x182b37);
+
+        // Frosted action Bento card
+        self.glass_card(24., 214., 372., 116., 18., 0x141b28, 0x0e131e, 0x2b374d, 0x161d2a);
+
+        let (bt, bb) = if self.stage == Stage::Installing {
+            (0x1f4843, 0x153533)
         } else if self.hot == Hit::Btn {
-            0x7dffdd
+            (0x88ffe0, 0x4bf0c4)
         } else {
-            MINT
+            (0x69fad0, 0x35e0b3)
         };
-        self.rect(40., 224., 310., 54., 15., btn_col);
+        self.glass_card(40., 230., 340., 52., 13., bt, bb, bt, bb);
 
         if !self.logo.is_null() {
             unsafe {
                 DrawIconEx(
                     self.dc,
-                    self.px(163),
-                    self.px(52),
+                    self.px(180),
+                    self.px(72),
                     self.logo,
-                    self.px(64),
-                    self.px(64),
+                    self.px(60),
+                    self.px(60),
                     0,
                     null_mut(),
                     DI_NORMAL,
                 );
             }
         }
+        self.text_align("Установка RobRoute", (22, 10, 240, 32), 13, 600, MUTE, DT_LEFT);
         self.text(
             &format!("RobRoute {}", env!("CARGO_PKG_VERSION")),
-            (24, 128, 342, 34),
+            (24, 148, 372, 30),
             22,
-            600,
+            700,
             TEXT,
         );
         let sub = match self.stage {
-            Stage::Ready => "Игровой маршрут для Windows 11 · 1 клик",
+            Stage::Ready => "Игровой маршрут для Windows 11  ·  1 клик",
             Stage::Installing => "Распаковываем и проверяем файлы…",
             Stage::Done => "Готово! Ярлык создан на рабочем столе",
             Stage::Failed => "Ошибка установки",
         };
         self.text(
             sub,
-            (24, 166, 342, 24),
-            14,
+            (24, 180, 372, 22),
+            13,
             400,
             match self.stage {
                 Stage::Done | Stage::Installing => MINT,
@@ -651,15 +742,15 @@ impl Ui {
         } else {
             DARK
         };
-        self.text(btn_txt, (40, 224, 310, 54), 16, 600, btn_fg);
+        self.text(btn_txt, (40, 230, 340, 52), 15, 600, btn_fg);
         let st = self.status.clone();
-        self.text(&st, (20, 296, 350, 24), 12, 400, MUTE);
+        self.text(&st, (36, 294, 348, 22), 11, 400, MUTE);
         self.text(
             "Удалить можно через «Установленные приложения»",
-            (20, 326, 350, 20),
+            (24, 348, 372, 20),
             11,
             400,
-            0x627387,
+            SUBTLE,
         );
         unsafe {
             BitBlt(dc, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
@@ -813,7 +904,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     let ly = u.logical((l >> 16) as i16 as i32);
                     (u.hit(lx, ly), ly)
                 });
-                if target == Hit::None && ly < 60 {
+                if target == Hit::None && ly < 52 {
                     return DefWindowProcW(
                         hwnd,
                         WM_NCLBUTTONDOWN,

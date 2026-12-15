@@ -1,7 +1,7 @@
 //! Only enumerate a single directory requested by the user. No Explorer extensions.
 use super::*;
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-const PAGE: usize = 6;
+const PAGE: usize = 7;
 #[derive(Clone, PartialEq, Default)]
 pub(super) struct Folder {
     pub path: PathBuf,
@@ -71,13 +71,13 @@ impl Folder {
     }
     pub fn hit(&self, x: i32, y: i32) -> Item {
         match (x, y) {
-            (24..=72, 70..=116) if !self.path.as_os_str().is_empty() => Item::Up,
-            (318..=366, 70..=116) if !self.path.as_os_str().is_empty() => Item::Drives,
-            (24..=366, 124..=399) if ((y - 124) / 46) < self.rows.len() as i32 => {
-                Item::Entry(((y - 124) / 46) as usize)
+            (18..=62, 68..=108) if !self.path.as_os_str().is_empty() => Item::Up,
+            (358..=402, 68..=108) if !self.path.as_os_str().is_empty() => Item::Drives,
+            (22..=398, 126..=462) if ((y - 126) / 48) < self.rows.len() as i32 => {
+                Item::Entry(((y - 126) / 48) as usize)
             }
-            (24..=88, 410..=462) if self.offset > 0 => Item::Prev,
-            (302..=366, 410..=462) if self.more => Item::Next,
+            (18..=96, 486..=526) if self.offset > 0 => Item::Prev,
+            (324..=402, 486..=526) if self.more => Item::Next,
             _ => Item::None,
         }
     }
@@ -143,7 +143,7 @@ fn local_picker_only_shows_directories_and_executables() {
     assert!(folder.rows.len() <= PAGE);
     for (i, (path, dir)) in folder.rows.iter().enumerate() {
         assert!(*dir || path.extension().unwrap().eq_ignore_ascii_case("exe"));
-        assert_eq!(folder.hit(150, 145 + 46 * i as i32), Item::Entry(i));
+        assert_eq!(folder.hit(150, 148 + 48 * i as i32), Item::Entry(i));
     }
     assert!(
         Folder::load(PathBuf::new(), 0)
