@@ -41,6 +41,7 @@ pub(super) struct Tray {
     icon_idle: HICON,
     icon_active: HICON,
     icon_warn: HICON,
+    owned_icons: [bool; 3],
     state: TrayState,
     added: bool,
     tip: String,
@@ -180,7 +181,9 @@ fn make_state_icon(size: i32, state: TrayState) -> HICON {
                 px[off + 3] = (a * 255. / 16. + 0.5).clamp(0., 255.) as u8;
             }
         }
-        let mask = CreateBitmap(n, n, 1, 1, null());
+        let stride = (((n as usize) + 15) / 16) * 2;
+        let mask_bits = vec![0u8; stride * (n as usize)];
+        let mask = CreateBitmap(n, n, 1, 1, mask_bits.as_ptr().cast());
         let ii = ICONINFO {
             fIcon: 1,
             xHotspot: 0,
@@ -251,15 +254,19 @@ impl Tray {
     pub fn new(hwnd: HWND, tip: &str, state: TrayState) -> Self {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON).max(16) };
         let fallback = || unsafe { LoadIconW(GetModuleHandleW(null()), 1usize as _) };
-        let build = |st| {
+        let build = |st| -> (HICON, bool) {
             let h = make_state_icon(size, st);
-            if h.is_null() { fallback() } else { h }
+            if h.is_null() { (fallback(), false) } else { (h, true) }
         };
+        let (icon_idle, o0) = build(TrayState::Idle);
+        let (icon_active, o1) = build(TrayState::Active);
+        let (icon_warn, o2) = build(TrayState::Warn);
         let mut tray = Self {
             hwnd,
-            icon_idle: build(TrayState::Idle),
-            icon_active: build(TrayState::Active),
-            icon_warn: build(TrayState::Warn),
+            icon_idle,
+            icon_active,
+            icon_warn,
+            owned_icons: [o0, o1, o2],
             state,
             added: false,
             tip: String::new(),
@@ -355,6 +362,7 @@ impl Tray {
 pub(super) fn show_menu(
     hwnd: HWND,
     visible: bool,
+    activated: bool,
     mode: Mode,
     prefs: u32,
     can_select: bool,
@@ -374,13 +382,16 @@ pub(super) fn show_menu(
         AppendMenuW(menu, MF_STRING, IDM_SHOW as usize, wide(show_label).as_ptr());
         SetMenuDefaultItem(menu, IDM_SHOW, 0);
 
-        let (toggle_label, toggle_flags) = match mode {
+        let (toggle_label, mut toggle_flags) = match mode {
             Mode::Running => ("Отключить", MF_STRING),
             Mode::WaitingVpn | Mode::Reconnecting => ("Отменить", MF_STRING),
             Mode::Idle | Mode::Error => ("Подключить", MF_STRING),
-            Mode::Checking => ("Подключение…", MF_STRING | MF_GRAYED),
+            Mode::Checking => ("Отменить", MF_STRING),
             Mode::Stopping => ("Отключение…", MF_STRING | MF_GRAYED),
         };
+        if !activated {
+            toggle_flags |= MF_GRAYED;
+        }
         AppendMenuW(
             menu,
             toggle_flags,
@@ -393,7 +404,7 @@ pub(super) fn show_menu(
             for (i, g) in games_list.iter().take(5).enumerate() {
                 let checked = g.as_os_str().eq_ignore_ascii_case(active_game.as_os_str());
                 let mut flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-                if !can_select {
+                if !can_select || !activated {
                     flags |= MF_GRAYED;
                 }
                 let name = games::display_name(g);
@@ -404,7 +415,13 @@ pub(super) fn show_menu(
         }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let chk = |bit: u32| MF_STRING | if prefs & bit != 0 { MF_CHECKED } else { MF_UNCHECKED };
+        let chk = |bit: u32| {
+            let mut f = MF_STRING | if prefs & bit != 0 { MF_CHECKED } else { MF_UNCHECKED };
+            if !activated {
+                f |= MF_GRAYED;
+            }
+            f
+        };
         AppendMenuW(
             menu,
             chk(8),
@@ -466,8 +483,12 @@ pub(super) fn show_menu(
 impl Drop for Tray {
     fn drop(&mut self) {
         self.remove();
-        for h in [self.icon_idle, self.icon_active, self.icon_warn] {
-            if !h.is_null() {
+        for (h, owned) in [
+            (self.icon_idle, self.owned_icons[0]),
+            (self.icon_active, self.owned_icons[1]),
+            (self.icon_warn, self.owned_icons[2]),
+        ] {
+            if owned && !h.is_null() {
                 unsafe {
                     DestroyIcon(h);
                 }

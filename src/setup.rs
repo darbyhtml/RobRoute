@@ -7,6 +7,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
+    collections::HashMap,
     env,
     ffi::c_void,
     fs, io,
@@ -32,7 +33,10 @@ use windows_sys::{
         },
         UI::{
             HiDpi::*,
-            Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::{
+                ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+                VK_RETURN,
+            },
             Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath},
             WindowsAndMessaging::*,
         },
@@ -144,7 +148,8 @@ unsafe fn create_lnk(lnk: &Path, target: &Path, workdir: &Path, desc: &str) -> b
     let sl = sl_raw as *mut ComObject;
     let vtbl = unsafe { (*sl).vtbl };
 
-    type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+    type QueryInterfaceFn =
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
     type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
     type SetStrFn = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
     type SetIconFn = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
@@ -213,7 +218,6 @@ fn remove_shortcuts() {
     }
 }
 
-/// Ask any running RobRoute window to close gracefully (stopping WinDivert cleanly) before fallback.
 fn stop_running_robroute() {
     unsafe {
         let class = wide("RobRoute.Session");
@@ -249,6 +253,16 @@ fn verify_sha256(path: &Path, expected: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn write_safe(path: &Path, data: &[u8]) -> io::Result<()> {
+    if fs::write(path, data).is_err() {
+        let old = path.with_extension("old");
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(path, &old);
+        fs::write(path, data)?;
+    }
+    Ok(())
+}
+
 fn do_install(target_dir: &Path, register_shell: bool) -> io::Result<PathBuf> {
     let lic_dir = target_dir.join("Licenses");
     fs::create_dir_all(&lic_dir)?;
@@ -260,15 +274,6 @@ fn do_install(target_dir: &Path, register_shell: bool) -> io::Result<PathBuf> {
     let exe_path = target_dir.join("RobRoute.exe");
     let dll_path = target_dir.join("WinDivert.dll");
     let sys_path = target_dir.join("WinDivert64.sys");
-    let write_safe = |path: &Path, data: &[u8]| -> io::Result<()> {
-        if fs::write(path, data).is_err() {
-            let old = path.with_extension("old");
-            let _ = fs::remove_file(&old);
-            let _ = fs::rename(path, &old);
-            fs::write(path, data)?;
-        }
-        Ok(())
-    };
     write_safe(&exe_path, PAYLOAD_EXE)?;
     write_safe(&dll_path, PAYLOAD_DLL)?;
     write_safe(&sys_path, PAYLOAD_SYS)?;
@@ -279,12 +284,13 @@ fn do_install(target_dir: &Path, register_shell: bool) -> io::Result<PathBuf> {
     let _ = fs::write(lic_dir.join("WinDivert.txt"), PAYLOAD_LIC_WD);
     let _ = fs::write(lic_dir.join("Rust-libraries.txt"), PAYLOAD_LIC_RS);
 
-    // Copy setup itself as Uninstall.exe for Windows Apps & Features.
+    // Copy setup itself safely as Uninstall.exe for Windows Apps & Features.
     let uninst = target_dir.join("Uninstall.exe");
     if let Ok(me) = env::current_exe()
         && !me.as_os_str().eq_ignore_ascii_case(uninst.as_os_str())
+        && let Ok(bytes) = fs::read(&me)
     {
-        let _ = fs::copy(&me, &uninst);
+        let _ = write_safe(&uninst, &bytes);
     }
 
     if register_shell {
@@ -343,14 +349,21 @@ enum Stage {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    None,
+    Btn,
+    Close,
+}
+
 static INSTALL_RES: Mutex<Option<io::Result<PathBuf>>> = Mutex::new(None);
 
 struct Ui {
     stage: Stage,
     status: String,
     installed_exe: Option<PathBuf>,
-    hot_btn: bool,
-    hot_close: bool,
+    hot: Hit,
+    down: Hit,
     dc: HDC,
     dib: HBITMAP,
     orig: HGDIOBJ,
@@ -359,6 +372,8 @@ struct Ui {
     h: i32,
     s: f32,
     logo: HICON,
+    bg: Vec<u32>,
+    fonts: HashMap<(i32, i32), HFONT>,
 }
 
 impl Drop for Ui {
@@ -367,6 +382,11 @@ impl Drop for Ui {
             SelectObject(self.dc, self.orig);
             DeleteObject(self.dib);
             DeleteDC(self.dc);
+            for (_, f) in self.fonts.drain() {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
             if !self.logo.is_null() {
                 DestroyIcon(self.logo);
             }
@@ -379,6 +399,16 @@ impl Ui {
         let s = (dpi as f32 / 96.).clamp(1., 2.5);
         let px = |n: i32| (n as f32 * s).round() as i32;
         let (w, h) = (px(WIDTH), px(HEIGHT));
+        let mut bg = vec![0u32; (w * h) as usize];
+        for py in 0..h {
+            let v = (py as f32 + 0.5) / s;
+            let dy = (v - 140.) / 260.;
+            for px_x in 0..w {
+                let u = (px_x as f32 + 0.5) / s;
+                let dx = (u - 195.) / 260.;
+                bg[(py * w + px_x) as usize] = mix(0x0c101a, 0x13202e, 1. - dx * dx - dy * dy);
+            }
+        }
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             let info = BITMAPINFO {
@@ -414,8 +444,8 @@ impl Ui {
                         .unwrap_or_default()
                 ),
                 installed_exe: None,
-                hot_btn: false,
-                hot_close: false,
+                hot: Hit::None,
+                down: Hit::None,
                 dc,
                 dib,
                 orig,
@@ -424,6 +454,8 @@ impl Ui {
                 h,
                 s,
                 logo,
+                bg,
+                fonts: HashMap::new(),
             })
         }
     }
@@ -432,6 +464,43 @@ impl Ui {
     }
     fn logical(&self, n: i32) -> i32 {
         (n as f32 / self.s).floor() as i32
+    }
+    fn hit(&self, lx: i32, ly: i32) -> Hit {
+        if self.stage != Stage::Installing && (344..=384).contains(&lx) && (10..=51).contains(&ly) {
+            Hit::Close
+        } else if self.stage != Stage::Installing
+            && (40..=350).contains(&lx)
+            && (224..=278).contains(&ly)
+        {
+            Hit::Btn
+        } else {
+            Hit::None
+        }
+    }
+    fn get_font(&mut self, size: i32, weight: i32) -> HFONT {
+        if let Some(&f) = self.fonts.get(&(size, weight)) {
+            return f;
+        }
+        let f = unsafe {
+            CreateFontW(
+                -self.px(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            )
+        };
+        self.fonts.insert((size, weight), f);
+        f
     }
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) {
         let s = self.s;
@@ -477,26 +546,18 @@ impl Ui {
             }
         }
     }
-    fn text(&self, label: &str, area: (i32, i32, i32, i32), size: i32, weight: i32, rgb: u32) {
+    fn text(
+        &mut self,
+        label: &str,
+        area: (i32, i32, i32, i32),
+        size: i32,
+        weight: i32,
+        rgb: u32,
+    ) {
         let (x, y, w, h) = area;
         let label = wide(label);
+        let font = self.get_font(size, weight);
         unsafe {
-            let font = CreateFontW(
-                -self.px(size),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                wide("Segoe UI").as_ptr(),
-            );
             let old = SelectObject(self.dc, font);
             SetTextColor(self.dc, colorref(rgb));
             let mut rect = RECT {
@@ -513,32 +574,27 @@ impl Ui {
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
             SelectObject(self.dc, old);
-            DeleteObject(font);
         }
     }
     fn draw(&mut self, dc: HDC) {
         unsafe {
             GdiFlush();
+            let px = std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize);
+            px.copy_from_slice(&self.bg);
         }
-        let s = self.s;
-        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) };
-        for py in 0..self.h {
-            let v = (py as f32 + 0.5) / s;
-            let dy = (v - 140.) / 260.;
-            for px_x in 0..self.w {
-                let u = (px_x as f32 + 0.5) / s;
-                let dx = (u - 195.) / 260.;
-                px[(py * self.w + px_x) as usize] = mix(0x0c101a, 0x13202e, 1. - dx * dx - dy * dy);
-            }
-        }
-        if self.hot_close {
+        if self.hot == Hit::Close {
             self.rect(347., 14., 34., 34., 10., 0xba3c56);
         }
-        self.line((358.5, 25.5), (369.5, 36.5), 1.45, TEXT);
-        self.line((358.5, 36.5), (369.5, 25.5), 1.45, TEXT);
+        let close_col = if self.stage == Stage::Installing {
+            0x4c5a6d
+        } else {
+            TEXT
+        };
+        self.line((358.5, 25.5), (369.5, 36.5), 1.45, close_col);
+        self.line((358.5, 36.5), (369.5, 25.5), 1.45, close_col);
         let btn_col = if self.stage == Stage::Installing {
-            0x2b5e57
-        } else if self.hot_btn {
+            0x224b46
+        } else if self.hot == Hit::Btn {
             0x7dffdd
         } else {
             MINT
@@ -590,8 +646,14 @@ impl Ui {
             Stage::Done => "Запустить RobRoute",
             Stage::Failed => "Повторить",
         };
-        self.text(btn_txt, (40, 224, 310, 54), 16, 600, DARK);
-        self.text(&self.status, (20, 296, 350, 24), 12, 400, MUTE);
+        let btn_fg = if self.stage == Stage::Installing {
+            MINT
+        } else {
+            DARK
+        };
+        self.text(btn_txt, (40, 224, 310, 54), 16, 600, btn_fg);
+        let st = self.status.clone();
+        self.text(&st, (20, 296, 350, 24), 12, 400, MUTE);
         self.text(
             "Удалить можно через «Установленные приложения»",
             (20, 326, 350, 20),
@@ -607,6 +669,42 @@ impl Ui {
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+unsafe fn trigger_primary(hwnd: HWND) {
+    let (launch, start_bg) = UI.with_borrow_mut(|u| {
+        let u = u.as_mut().unwrap();
+        if u.stage == Stage::Done {
+            return (u.installed_exe.clone(), false);
+        }
+        if u.stage == Stage::Installing {
+            return (None, false);
+        }
+        u.stage = Stage::Installing;
+        u.status = "Копируем файлы и проверяем SHA-256…".into();
+        u.hot = Hit::None;
+        (None, true)
+    });
+    if let Some(exe) = launch {
+        let _ = Command::new(exe).spawn();
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        return;
+    }
+    if start_bg {
+        unsafe {
+            InvalidateRect(hwnd, null(), 0);
+        }
+        let hwnd_val = hwnd as usize;
+        thread::spawn(move || {
+            let res = install_dir().and_then(|d| do_install(&d, true));
+            *INSTALL_RES.lock().unwrap() = Some(res);
+            unsafe {
+                PostMessageW(hwnd_val as HWND, WM_INSTALL_DONE, 0, 0);
+            }
+        });
+    }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -625,25 +723,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_ERASEBKGND => 1,
             WM_MOUSEMOVE => {
-                let (lx, ly, busy) = UI.with_borrow(|u| {
+                let target = UI.with_borrow(|u| {
                     let u = u.as_ref().unwrap();
-                    (
+                    let raw = u.hit(
                         u.logical(l as i16 as i32),
                         u.logical((l >> 16) as i16 as i32),
-                        u.stage == Stage::Installing,
-                    )
+                    );
+                    if u.down != Hit::None && raw != u.down {
+                        Hit::None
+                    } else {
+                        raw
+                    }
                 });
-                let hb = !busy && (40..=350).contains(&lx) && (224..=278).contains(&ly);
-                let hc = (344..=384).contains(&lx) && (10..=51).contains(&ly);
                 let changed = UI.with_borrow_mut(|u| {
                     let u = u.as_mut().unwrap();
-                    let c = u.hot_btn != hb || u.hot_close != hc;
-                    u.hot_btn = hb;
-                    u.hot_close = hc;
+                    let c = u.hot != target;
+                    u.hot = target;
                     c
                 });
                 if changed {
-                    if hb || hc {
+                    if target != Hit::None {
                         TrackMouseEvent(&mut TRACKMOUSEEVENT {
                             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                             dwFlags: TME_LEAVE,
@@ -655,22 +754,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
                 SetCursor(LoadCursorW(
                     null_mut(),
-                    if hb || hc { IDC_HAND } else { IDC_ARROW },
+                    if target != Hit::None { IDC_HAND } else { IDC_ARROW },
                 ));
                 0
             }
             0x02a3 => {
                 let changed = UI.with_borrow_mut(|u| {
                     let u = u.as_mut().unwrap();
-                    let c = u.hot_btn || u.hot_close;
-                    u.hot_btn = false;
-                    u.hot_close = false;
+                    let c = u.hot != Hit::None;
+                    u.hot = Hit::None;
                     c
                 });
                 if changed {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
+            }
+            WM_SETCURSOR if l as u16 == HTCLIENT as u16 => {
+                let mut pt = POINT::default();
+                let over = if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                    UI.with_borrow(|u| {
+                        let u = u.as_ref().unwrap();
+                        u.hit(u.logical(pt.x), u.logical(pt.y)) != Hit::None
+                    })
+                } else {
+                    false
+                };
+                SetCursor(LoadCursorW(
+                    null_mut(),
+                    if over { IDC_HAND } else { IDC_ARROW },
+                ));
+                1
             }
             WM_INSTALL_DONE => {
                 if let Some(res) = INSTALL_RES.lock().unwrap().take() {
@@ -693,54 +807,79 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 0
             }
             WM_LBUTTONDOWN => {
-                let (lx, ly) = UI.with_borrow(|u| {
+                let (target, ly) = UI.with_borrow(|u| {
                     let u = u.as_ref().unwrap();
-                    (
-                        u.logical(l as i16 as i32),
-                        u.logical((l >> 16) as i16 as i32),
-                    )
+                    let lx = u.logical(l as i16 as i32);
+                    let ly = u.logical((l >> 16) as i16 as i32);
+                    (u.hit(lx, ly), ly)
                 });
-                if (344..=384).contains(&lx) && (10..=51).contains(&ly) {
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                if (40..=350).contains(&lx) && (224..=278).contains(&ly) {
-                    let (launch, start_bg) = UI.with_borrow_mut(|u| {
-                        let u = u.as_mut().unwrap();
-                        if u.stage == Stage::Done {
-                            return (u.installed_exe.clone(), false);
-                        }
-                        if u.stage == Stage::Installing {
-                            return (None, false);
-                        }
-                        u.stage = Stage::Installing;
-                        u.status = "Копируем файлы и проверяем SHA-256…".into();
-                        u.hot_btn = false;
-                        (None, true)
-                    });
-                    if let Some(exe) = launch {
-                        let _ = Command::new(exe).spawn();
-                        DestroyWindow(hwnd);
-                        return 0;
-                    }
-                    if start_bg {
-                        InvalidateRect(hwnd, null(), 0);
-                        let hwnd_val = hwnd as usize;
-                        thread::spawn(move || {
-                            let res = install_dir().and_then(|d| do_install(&d, true));
-                            *INSTALL_RES.lock().unwrap() = Some(res);
-                            PostMessageW(hwnd_val as HWND, WM_INSTALL_DONE, 0, 0);
-                        });
-                    }
-                    return 0;
-                }
-                if ly < 60 {
+                if target == Hit::None && ly < 60 {
                     return DefWindowProcW(
                         hwnd,
                         WM_NCLBUTTONDOWN,
                         HTCAPTION as _,
                         GetMessagePos() as _,
                     );
+                }
+                if target != Hit::None {
+                    SetCapture(hwnd);
+                    UI.with_borrow_mut(|u| u.as_mut().unwrap().down = target);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let at = UI.with_borrow(|u| {
+                    let u = u.as_ref().unwrap();
+                    u.hit(
+                        u.logical(l as i16 as i32),
+                        u.logical((l >> 16) as i16 as i32),
+                    )
+                });
+                let was = UI.with_borrow_mut(|u| {
+                    let u = u.as_mut().unwrap();
+                    let prev = u.down;
+                    u.down = Hit::None;
+                    prev
+                });
+                if was != Hit::None {
+                    ReleaseCapture();
+                }
+                if at == was {
+                    match at {
+                        Hit::Close => {
+                            DestroyWindow(hwnd);
+                        }
+                        Hit::Btn => trigger_primary(hwnd),
+                        Hit::None => (),
+                    }
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                UI.with_borrow_mut(|u| {
+                    if let Some(u) = u.as_mut() {
+                        u.down = Hit::None;
+                    }
+                });
+                0
+            }
+            WM_KEYDOWN if l & (1 << 30) == 0 => {
+                let busy = UI.with_borrow(|u| u.as_ref().unwrap().stage == Stage::Installing);
+                if !busy {
+                    match w as u16 {
+                        VK_RETURN => trigger_primary(hwnd),
+                        VK_ESCAPE => {
+                            DestroyWindow(hwnd);
+                        }
+                        _ => (),
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                let busy = UI.with_borrow(|u| u.as_ref().unwrap().stage == Stage::Installing);
+                if !busy {
+                    DestroyWindow(hwnd);
                 }
                 0
             }

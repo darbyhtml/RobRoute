@@ -1,5 +1,6 @@
 //! Single native DIB for the whole window with static background cache, cached HFONT pool,
-//! fast SDF interior fills, rounded icons, and demand-driven 60 FPS micro-animations.
+//! fast SDF interior fills, anti-aliased rounded icons & flags, Win10 icon-font fallback,
+//! proper Z-ordered toasts, and demand-driven 60 FPS micro-animations.
 //! All positions are logical pixels at 96 dpi.
 use super::*;
 use std::{
@@ -20,12 +21,31 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     let c = |mask| ((a & mask) * (256 - t) + (b & mask) * t) >> 8 & mask;
     c(0xff00ff) | c(0xff00)
 }
+/// Symmetric smoothstep for reversible transitions (ON<->OFF both feel silky smooth!).
+fn smoothstep(t: f32) -> f32 {
+    let x = t.clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+/// Fast deceleration for one-shot expanding effects (connect shockwave).
 fn ease_out(t: f32) -> f32 {
     let u = 1. - t.clamp(0., 1.);
     1. - u * u * u
 }
 fn colorref(rgb: u32) -> u32 {
     (rgb & 255) << 16 | rgb & 0xff00 | rgb >> 16
+}
+fn detect_icon_font() -> &'static str {
+    // Segoe Fluent Icons ships on Windows 11; fall back to Segoe MDL2 Assets on Windows 10.
+    let windir = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    if PathBuf::from(windir)
+        .join("Fonts")
+        .join("SegoeIcons.ttf")
+        .is_file()
+    {
+        "Segoe Fluent Icons"
+    } else {
+        "Segoe MDL2 Assets"
+    }
 }
 
 struct Surface<'a> {
@@ -74,7 +94,6 @@ impl Surface<'_> {
         if left >= right || top >= bottom {
             return;
         }
-        // Safe fully-opaque interior bounds (1.5 px inside borders/corners).
         let in_y0 = ((y + r) * s).ceil() as i32 + 1;
         let in_y1 = (((y + h - r) * s).floor() as i32 - 1).min(bottom);
         let in_x0 = ((x * s).ceil() as i32 + 1).max(left);
@@ -90,7 +109,6 @@ impl Surface<'_> {
             let v = (py as f32 + 0.5) / s;
             let dy = (v - cy).abs() - hh;
             if can_fast && py >= in_y0 && py < in_y1 {
-                // Left AA edge
                 for px_x in left..in_x0 {
                     let u = (px_x as f32 + 0.5) / s;
                     let dx = (u - cx).abs() - hw;
@@ -98,9 +116,7 @@ impl Surface<'_> {
                     let idx = row + px_x as usize;
                     self.px[idx] = mix(self.px[idx], c, (r - d) * s + 0.5);
                 }
-                // Pure interior fill (SIMD memset speed!)
                 self.px[row + in_x0 as usize..row + in_x1 as usize].fill(c);
-                // Right AA edge
                 for px_x in in_x1..right {
                     let u = (px_x as f32 + 0.5) / s;
                     let dx = (u - cx).abs() - hw;
@@ -147,7 +163,7 @@ impl Surface<'_> {
             },
         )
     }
-    /// Crisp SDF circular refresh icon (rotates smoothly when `spinning` is true).
+    /// Crisp SDF circular refresh icon with mathematically tangent arrowhead.
     fn refresh_arc(&mut self, cx: f32, cy: f32, spin: f32, spinning: bool, c: u32) {
         let base_ang = if spinning { spin * TAU } else { -0.55 };
         let span = if spinning { 4.4 } else { 4.75 };
@@ -179,20 +195,20 @@ impl Surface<'_> {
                 p
             }
         });
-        // Small arrowhead at the leading end of the arc
+        // Barbs straddle the backward tangent (tip_ang - PI/2 = tip_ang - 1.57)
         let tip_ang = base_ang + span;
         let (sn, cs) = tip_ang.sin_cos();
         let tip = (cx + r * cs, cy + r * sn);
         let back1 = (
-            tip.0 + 4.2 * (tip_ang + 2.25).cos(),
-            tip.1 + 4.2 * (tip_ang + 2.25).sin(),
+            tip.0 + 3.8 * (tip_ang - 2.15).cos(),
+            tip.1 + 3.8 * (tip_ang - 2.15).sin(),
         );
         let back2 = (
-            tip.0 + 4.2 * (tip_ang - 2.05).cos(),
-            tip.1 + 4.2 * (tip_ang - 2.05).sin(),
+            tip.0 + 3.8 * (tip_ang - 0.95).cos(),
+            tip.1 + 3.8 * (tip_ang - 0.95).sin(),
         );
-        self.line(tip, back1, 1.6, c);
-        self.line(tip, back2, 1.6, c);
+        self.line(tip, back1, 1.55, c);
+        self.line(tip, back2, 1.55, c);
     }
     fn box_at(&mut self, top: f32, height: f32, hot: bool, focus: bool) {
         self.rect(
@@ -251,8 +267,8 @@ impl Surface<'_> {
         }
     }
     fn power(&mut self, v: &View) {
-        let pt = ease_out(v.anim.power_t);
-        let live = v.mode == Mode::Running;
+        let pt = smoothstep(v.anim.power_t);
+        let warn_live = v.mode == Mode::Running && v.ping == u64::MAX;
         let busy = matches!(
             v.mode,
             Mode::Checking | Mode::Stopping | Mode::WaitingVpn | Mode::Reconnecting
@@ -264,8 +280,10 @@ impl Surface<'_> {
         } else {
             1.0
         };
-        let accent = if busy {
+        let accent = if busy || warn_live {
             GOLD
+        } else if v.mode == Mode::Error {
+            CORAL
         } else {
             mix(MINT, 0x50ffbe, pt)
         };
@@ -274,7 +292,7 @@ impl Surface<'_> {
         let radius = if pressed { 86. } else { 90. };
         let rt = ease_out(v.anim.ripple_t);
         let has_ripple = v.anim.ripple_t < 1.0;
-        let ripple_r = 90. + 56. * rt;
+        let ripple_r = 90. + 54. * rt;
         let ripple_a = (1. - rt).powi(2) * 0.55;
 
         let base_glow = if hot { 0.16 } else { 0.078 };
@@ -310,15 +328,19 @@ impl Surface<'_> {
             } else {
                 mix(0x1d303e, 0x101c29, t)
             };
-            let on_surf = mix(0x85ffcb, if hot { 0x13cdbd } else { 0x30e6bf }, t);
+            let on_surf = if warn_live {
+                mix(0xffd28a, 0xd89342, t)
+            } else {
+                mix(0x85ffcb, if hot { 0x13cdbd } else { 0x30e6bf }, t)
+            };
             let surface = mix(off_surf, on_surf, pt);
             p = mix(p, surface, (radius - d) * s + 0.5);
             let rim_off = mix(accent, 0x189390, t * 0.86);
-            let rim = mix(rim_off, 0xb3ffe1, pt);
+            let rim = mix(rim_off, if warn_live { 0xffe4b8 } else { 0xb3ffe1 }, pt);
             ring(p, radius, if hot { 2.6 } else { 1.7 }, rim)
         });
 
-        // 96 radial ticks: smooth radar comet when Checking/Reconnecting/Stopping!
+        // 96 radial ticks: harmonious GOLD radar comet during Checking/Reconnecting/Stopping
         let comet = matches!(
             v.mode,
             Mode::Checking | Mode::Reconnecting | Mode::Stopping
@@ -330,9 +352,9 @@ impl Surface<'_> {
             let xy = |r: f32| (cx + r * sn, cy - r * cs);
             let major = i % 8 == 0;
             let mut col = if major {
-                mix(0x659896, 0x88fdda, pt)
+                mix(0x659896, if warn_live { GOLD } else { 0x88fdda }, pt)
             } else {
-                mix(0x325052, 0x439781, pt)
+                mix(0x325052, if warn_live { 0x8a6a38 } else { 0x439781 }, pt)
             };
             let mut width = if major { 1.65 } else { 1.1 };
             if comet {
@@ -345,7 +367,7 @@ impl Surface<'_> {
                 }
                 if behind < 15. {
                     let f = (1. - behind / 15.).powi(2);
-                    col = mix(col, if v.mode == Mode::Stopping { GOLD } else { MINT }, f);
+                    col = mix(col, GOLD, f);
                     width += 0.7 * f;
                 }
             } else if v.mode == Mode::WaitingVpn && major {
@@ -366,66 +388,105 @@ impl Surface<'_> {
             mix(p, ink, (2.75 - d) * s + 0.5)
         });
         self.line((cx, cy_ic - 29.), (cx, cy_ic - 4.), 5.5, ink);
-        let _ = live;
     }
-    /// Rounded mini country flag (22x15) with crisp subtle border.
+    /// Single-SDF rounded country flag (22x15, r=2.5) with crisp border and zero corner notches.
     fn flag(&mut self, x: f32, y: f32, code: &str) {
-        // Outer subtle frame
         self.rect(x - 1., y - 1., 24., 17., 3.5, 0x354659);
-        match code {
-            "NL" => {
-                self.rect(x, y, 22., 15., 2.5, 0xf5f6fa);
-                self.rect(x, y, 22., 5.2, 2.2, 0xee4e55);
-                self.rect(x, y + 9.8, 22., 5.2, 2.2, 0x467cfa);
-                self.rect(x, y + 4.8, 22., 5.4, 0., 0xf5f6fa);
+        let s = self.s;
+        let (w, h, r) = (22., 15., 2.5);
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        let (hw, hh) = (w * 0.5 - r, h * 0.5 - r);
+        self.shade((x, y, x + w, y + h), |u, v, p| {
+            let dx = (u - cx).abs() - hw;
+            let dy = (v - cy).abs() - hh;
+            let d = if dx > 0. && dy > 0. {
+                (dx * dx + dy * dy).sqrt()
+            } else {
+                dx.max(dy)
+            };
+            let cov = ((r - d) * s + 0.5).clamp(0., 1.);
+            if cov <= 0. {
+                return p;
             }
-            "DE" => {
-                self.rect(x, y, 22., 15., 2.5, 0xe03e44);
-                self.rect(x, y, 22., 5.2, 2.2, 0x1c2028);
-                self.rect(x, y + 9.8, 22., 5.2, 2.2, 0xf5c842);
-                self.rect(x, y + 4.8, 22., 5.4, 0., 0xe03e44);
-            }
-            "FI" => {
-                self.rect(x, y, 22., 15., 2.5, 0xf5f6fa);
-                self.rect(x, y + 5.5, 22., 4., 0., 0x2d68d8);
-                self.rect(x + 6., y, 4., 15., 0., 0x2d68d8);
-            }
-            "SE" => {
-                self.rect(x, y, 22., 15., 2.5, 0x2a69c7);
-                self.rect(x, y + 6., 22., 3., 0., 0xf7c93b);
-                self.rect(x + 6., y, 3., 15., 0., 0xf7c93b);
-            }
-            "PL" => {
-                self.rect(x, y, 22., 15., 2.5, 0xe03e44);
-                self.rect(x, y, 22., 7.8, 2.2, 0xf5f6fa);
-                self.rect(x, y + 7.5, 22., 7.5, 2.2, 0xe03e44);
-            }
-            "FR" => {
-                self.rect(x, y, 22., 15., 2.5, 0xf5f6fa);
-                self.rect(x, y, 7.6, 15., 2.2, 0x3262cf);
-                self.rect(x + 14.4, y, 7.6, 15., 2.2, 0xe8484f);
-                self.rect(x + 7.2, y, 7.6, 15., 0., 0xf5f6fa);
-            }
-            "EE" => {
-                self.rect(x, y, 22., 15., 2.5, 0x1a1e26);
-                self.rect(x, y, 22., 5.2, 2.2, 0x3b86e8);
-                self.rect(x, y + 9.8, 22., 5.2, 2.2, 0xf5f6fa);
-                self.rect(x, y + 4.8, 22., 5.4, 0., 0x1a1e26);
-            }
-            "LV" => {
-                self.rect(x, y, 22., 15., 2.5, 0x9c2c3c);
-                self.rect(x, y + 6., 22., 3., 0., 0xf5f6fa);
-            }
-            "CH" => {
-                self.rect(x, y, 22., 15., 2.5, 0xe03e44);
-                self.rect(x + 9.5, y + 3., 3., 9., 0., 0xf5f6fa);
-                self.rect(x + 6.5, y + 6., 9., 3., 0., 0xf5f6fa);
-            }
-            _ => {
-                self.rect(x, y, 22., 15., 2.5, 0x2b55a8);
-                self.dot(x + 11., y + 7.5, 3., MINT);
-            }
-        }
+            let lx = u - x;
+            let ly = v - y;
+            let c = match code {
+                "NL" => {
+                    if ly < 5. {
+                        0xee4e55
+                    } else if ly < 10. {
+                        0xf5f6fa
+                    } else {
+                        0x467cfa
+                    }
+                }
+                "DE" => {
+                    if ly < 5. {
+                        0x1c2028
+                    } else if ly < 10. {
+                        0xe03e44
+                    } else {
+                        0xf5c842
+                    }
+                }
+                "FI" => {
+                    if (5.5..9.5).contains(&ly) || (6.0..10.0).contains(&lx) {
+                        0x2d68d8
+                    } else {
+                        0xf5f6fa
+                    }
+                }
+                "SE" => {
+                    if (6.0..9.0).contains(&ly) || (6.0..9.0).contains(&lx) {
+                        0xf7c93b
+                    } else {
+                        0x2a69c7
+                    }
+                }
+                "PL" => {
+                    if ly < 7.5 { 0xf5f6fa } else { 0xe03e44 }
+                }
+                "FR" => {
+                    if lx < 7.35 {
+                        0x3262cf
+                    } else if lx < 14.65 {
+                        0xf5f6fa
+                    } else {
+                        0xe8484f
+                    }
+                }
+                "EE" => {
+                    if ly < 5. {
+                        0x3b86e8
+                    } else if ly < 10. {
+                        0x1a1e26
+                    } else {
+                        0xf5f6fa
+                    }
+                }
+                "LV" => {
+                    if (6.0..9.0).contains(&ly) {
+                        0xf5f6fa
+                    } else {
+                        0x9c2c3c
+                    }
+                }
+                "CH" => {
+                    if ((9.5..12.5).contains(&lx) && (3.0..12.0).contains(&ly))
+                        || ((6.5..15.5).contains(&lx) && (6.0..9.0).contains(&ly))
+                    {
+                        0xf5f6fa
+                    } else {
+                        0xe03e44
+                    }
+                }
+                _ => {
+                    let cd = ((lx - 11.).powi(2) + (ly - 7.5).powi(2)).sqrt();
+                    if cd < 3. { MINT } else { 0x2b55a8 }
+                }
+            };
+            mix(p, c, cov)
+        });
     }
     fn frame(&mut self, v: &View) {
         // Window chrome buttons
@@ -485,7 +546,8 @@ impl Surface<'_> {
                 };
                 self.rect(30. + shake, 236., 330., 54., 14., border_c);
                 self.rect(31.5 + shake, 237.5, 327., 51., 12.5, 0x121a26);
-                let p_hot = v.hot == Item::PasteCode || v.focus == Item::PasteCode;
+                let p_hot = !v.activate_busy
+                    && (v.hot == Item::PasteCode || v.focus == Item::PasteCode);
                 self.rect(
                     272. + shake,
                     245.,
@@ -497,7 +559,7 @@ impl Surface<'_> {
                 let ready = v.code_input.len() >= 8;
                 let btn_hot = v.hot == Item::ActivateBtn || v.focus == Item::ActivateBtn;
                 let btn_col = if v.activate_busy {
-                    0x2b5e57
+                    0x224b46
                 } else if !ready {
                     if btn_hot { 0x234c48 } else { 0x1c3d3b }
                 } else if btn_hot {
@@ -509,6 +571,8 @@ impl Surface<'_> {
             }
             Page::Home => {
                 self.rect(298., 22., 1., 18., 0., 0x283241);
+                // Draw Power FIRST so glow NEVER bleeds over UpdateBanner!
+                self.power(v);
                 if v.update.is_some() {
                     let hot = v.hot == Item::UpdateBanner || v.focus == Item::UpdateBanner;
                     let has_err = !v.update_err.is_empty();
@@ -541,10 +605,31 @@ impl Surface<'_> {
                         },
                     );
                 }
-                self.power(v);
-                if v.hot == Item::HomeServer || v.focus == Item::HomeServer {
-                    self.rect(74., 393., 242., 28., 12., 0x354b60);
-                    self.rect(75., 394., 240., 26., 11., 0x1b2736);
+                // Wide clickable HomeServer chip (subtle resting pill when selectable!)
+                let srv_hot = v.hot == Item::HomeServer || v.focus == Item::HomeServer;
+                if v.can_select() {
+                    self.rect(
+                        32.,
+                        393.,
+                        326.,
+                        28.,
+                        13.,
+                        if v.focus == Item::HomeServer {
+                            MINT
+                        } else if srv_hot {
+                            0x425b73
+                        } else {
+                            0x212d3d
+                        },
+                    );
+                    self.rect(
+                        33.,
+                        394.,
+                        324.,
+                        26.,
+                        12.,
+                        if srv_hot { 0x1d2b3b } else { 0x131c28 },
+                    );
                 }
                 self.box_at(442., 70., v.hot == Item::Game, v.focus == Item::Game);
                 if v.can_select() {
@@ -553,12 +638,90 @@ impl Surface<'_> {
                 }
             }
             Page::Files => {
+                // Rounded pill chrome for Up / Drives / Prev / Next
+                if !v.folder.path.as_os_str().is_empty() {
+                    for (item, x) in [(Item::Up, 24.), (Item::Drives, 322.)] {
+                        let hot = v.hot == item || v.focus == item;
+                        self.rect(
+                            x,
+                            73.,
+                            44.,
+                            40.,
+                            11.,
+                            if v.focus == item {
+                                MINT
+                            } else if hot {
+                                0x486076
+                            } else {
+                                0x263242
+                            },
+                        );
+                        self.rect(
+                            x + 1.,
+                            74.,
+                            42.,
+                            38.,
+                            10.,
+                            if hot { 0x223040 } else { 0x161f2c },
+                        );
+                    }
+                }
                 self.box_at(122., 280., false, false);
                 for i in 0..v.folder.rows.len() {
                     let y = 124. + i as f32 * 46.;
                     if v.hot == Item::Entry(i) || v.focus == Item::Entry(i) {
                         self.rect(28., y + 1., 334., 44., 12., 0x263645);
                     }
+                }
+                if v.folder.offset > 0 {
+                    let hot = v.hot == Item::Prev || v.focus == Item::Prev;
+                    self.rect(
+                        24.,
+                        416.,
+                        64.,
+                        40.,
+                        11.,
+                        if v.focus == Item::Prev {
+                            MINT
+                        } else if hot {
+                            0x486076
+                        } else {
+                            0x263242
+                        },
+                    );
+                    self.rect(
+                        25.,
+                        417.,
+                        62.,
+                        38.,
+                        10.,
+                        if hot { 0x223040 } else { 0x161f2c },
+                    );
+                }
+                if v.folder.more {
+                    let hot = v.hot == Item::Next || v.focus == Item::Next;
+                    self.rect(
+                        302.,
+                        416.,
+                        64.,
+                        40.,
+                        11.,
+                        if v.focus == Item::Next {
+                            MINT
+                        } else if hot {
+                            0x486076
+                        } else {
+                            0x263242
+                        },
+                    );
+                    self.rect(
+                        303.,
+                        417.,
+                        62.,
+                        38.,
+                        10.,
+                        if hot { 0x223040 } else { 0x161f2c },
+                    );
                 }
             }
             Page::Games => {
@@ -579,9 +742,10 @@ impl Surface<'_> {
             }
             Page::Servers => {
                 self.rect(298., 22., 1., 18., 0., 0x283241);
-                let ref_col = if v.ping_servers_busy {
-                    MINT
-                } else if v.hot == Item::Refresh || v.focus == Item::Refresh {
+                let ref_col = if v.ping_servers_busy
+                    || v.hot == Item::Refresh
+                    || v.focus == Item::Refresh
+                {
                     MINT
                 } else {
                     TEXT
@@ -602,7 +766,6 @@ impl Surface<'_> {
                     let y = 144. + 68. * i as f32;
                     let item = Item::ServerPick(i);
                     self.box_at(y, 58., v.hot == item, v.focus == item);
-                    // Clean 36x36 rounded flag container aligned with ServerAuto & Games
                     self.rect(40., y + 11., 36., 36., 10., 0x2c3b4e);
                     self.rect(41., y + 12., 34., 34., 9., 0x1a2535);
                     self.flag(47., y + 21.5, &srv.code);
@@ -672,9 +835,8 @@ impl Surface<'_> {
                             if v.focus == key { 0x304352 } else { 0x202c3b },
                         );
                     }
-                    let t = ease_out(v.anim.toggle[i]);
+                    let t = smoothstep(v.anim.toggle[i]);
                     self.rect(308., y - 9.5, 38., 19., 9.5, mix(0x435063, MINT, t));
-                    // Subtle Apple-style capsule stretch mid-travel
                     let stretch = 2.6 * (t * PI).sin();
                     let kw = 13.6 + stretch;
                     let kx = 318. + 18. * t;
@@ -705,7 +867,7 @@ impl Surface<'_> {
                     self.line((340., 323.), (345., 328.), 1.8, MUTE);
                     self.line((345., 328.), (340., 333.), 1.8, MUTE);
                 }
-                // 60-second live ping & packet-loss mini-graph (y = 348..408)
+                // 60-second live ping & packet-loss mini-graph
                 if v.history_len > 0 {
                     for gy in [358., 380., 402.] {
                         self.rect(44., gy, 222., 1., 0., 0x1f2b3a);
@@ -752,7 +914,7 @@ impl Surface<'_> {
                         },
                     );
                 }
-                // Bottom utility pills (y = 500..534)
+                // Bottom utility row (y = 500..534)
                 let diag_hot = v.hot == Item::CopyDiag || v.focus == Item::CopyDiag;
                 self.rect(
                     24.,
@@ -776,14 +938,18 @@ impl Surface<'_> {
                     10.,
                     if diag_hot { 0x202c3b } else { 0x171f2c },
                 );
-                let key_hot = v.hot == Item::ChangeKey || v.focus == Item::ChangeKey;
+                let key_clickable = v.can_select() && v.profile_code != "OWNER-LAPTOP";
+                let key_hot =
+                    key_clickable && (v.hot == Item::ChangeKey || v.focus == Item::ChangeKey);
                 self.rect(
                     222.,
                     500.,
                     144.,
                     34.,
                     11.,
-                    if v.focus == Item::ChangeKey {
+                    if !key_clickable {
+                        0x1d2635
+                    } else if v.focus == Item::ChangeKey {
                         MINT
                     } else if key_hot {
                         0x486076
@@ -797,14 +963,21 @@ impl Surface<'_> {
                     142.,
                     32.,
                     10.,
-                    if key_hot { 0x202c3b } else { 0x171f2c },
+                    if !key_clickable {
+                        0x121924
+                    } else if key_hot {
+                        0x202c3b
+                    } else {
+                        0x171f2c
+                    },
                 );
             }
             Page::Admin => {
                 self.rect(298., 22., 1., 18., 0., 0x283241);
-                let ref_col = if v.admin_busy {
-                    MINT
-                } else if v.hot == Item::Refresh || v.focus == Item::Refresh {
+                let ref_col = if v.admin_busy
+                    || v.hot == Item::Refresh
+                    || v.focus == Item::Refresh
+                {
                     MINT
                 } else {
                     TEXT
@@ -813,8 +986,8 @@ impl Surface<'_> {
 
                 // Stats card (64..108)
                 self.box_at(64., 44., false, false);
-                if v.admin_data.is_some() {
-                    self.dot(44., 86., 3.8, MINT);
+                if let Some(d) = &v.admin_data {
+                    self.dot(44., 86., 3.8, if d.online > 0 { MINT } else { MUTE });
                 }
 
                 // Create card (116..204)
@@ -829,6 +1002,7 @@ impl Surface<'_> {
                     if name_hot { MINT } else { 0x334458 },
                 );
                 self.rect(37., 125., 210., 32., 8., 0x111824);
+                let ready = !v.admin_name.trim().is_empty();
                 let add_hot = v.hot == Item::AdminCreate || v.focus == Item::AdminCreate;
                 self.rect(
                     256.,
@@ -837,7 +1011,9 @@ impl Surface<'_> {
                     34.,
                     9.,
                     if v.admin_busy {
-                        0x2b5e57
+                        0x224b46
+                    } else if !ready {
+                        if add_hot { 0x234c48 } else { 0x1c3d3b }
                     } else if add_hot {
                         0x7dffdd
                     } else {
@@ -953,29 +1129,20 @@ impl Surface<'_> {
                             if xhot { 0x354659 } else { 0x233040 },
                         );
                     } else {
-                        let btn = |s: &mut Self, x: f32, w: f32, item: Item, danger: bool| {
+                        for (item, bx, bw) in admin_row_buttons(row, i) {
                             let hot = v.hot == item || v.focus == item;
+                            let danger = matches!(item, Item::AdminRevoke(_));
                             let bg = if hot {
                                 if danger { 0xba3c56 } else { 0x2b3e52 }
                             } else {
                                 0x1d2938
                             };
-                            s.rect(x, y + 11., w, 30., 8., bg);
-                        };
-                        btn(self, 232., 28., Item::AdminCopy(i), false);
-                        if row.status != "revoked" {
-                            btn(self, 264., 30., Item::AdminExtend(i), false);
-                        }
-                        if row.status == "active" {
-                            btn(self, 298., 26., Item::AdminReset(i), false);
-                        }
-                        if matches!(row.status.as_str(), "new" | "active") {
-                            btn(self, 328., 28., Item::AdminRevoke(i), true);
+                            self.rect(bx as f32, y + 11., bw as f32, 30., 8., bg);
                         }
                     }
                 }
 
-                // Pagination pills (y = 506..536)
+                // Pagination pills (y = 506..536) — never overlapped because toast sits at top!
                 if v.admin_page > 0 {
                     let hot = v.hot == Item::AdminPrev || v.focus == Item::AdminPrev;
                     self.rect(
@@ -984,7 +1151,21 @@ impl Surface<'_> {
                         72.,
                         30.,
                         9.,
-                        if hot { 0x2a3b4e } else { 0x171f2c },
+                        if v.focus == Item::AdminPrev {
+                            MINT
+                        } else if hot {
+                            0x3d5166
+                        } else {
+                            0x263242
+                        },
+                    );
+                    self.rect(
+                        25.,
+                        507.,
+                        70.,
+                        28.,
+                        8.,
+                        if hot { 0x233142 } else { 0x171f2c },
                     );
                 }
                 if start + 4 < list.len() {
@@ -995,22 +1176,24 @@ impl Surface<'_> {
                         72.,
                         30.,
                         9.,
-                        if hot { 0x2a3b4e } else { 0x171f2c },
+                        if v.focus == Item::AdminNext {
+                            MINT
+                        } else if hot {
+                            0x3d5166
+                        } else {
+                            0x263242
+                        },
+                    );
+                    self.rect(
+                        295.,
+                        507.,
+                        70.,
+                        28.,
+                        8.,
+                        if hot { 0x233142 } else { 0x171f2c },
                     );
                 }
             }
-        }
-
-        // Floating in-window mini-toast pill at bottom
-        if !v.anim.inline_toast.is_empty() {
-            let border = if v.anim.inline_toast_warn { GOLD } else { MINT };
-            let fill = if v.anim.inline_toast_warn {
-                0x2c2017
-            } else {
-                0x112a2e
-            };
-            self.rect(48., 505., 294., 32., 16., border);
-            self.rect(49., 506., 292., 30., 15., fill);
         }
     }
 }
@@ -1023,6 +1206,7 @@ pub(super) struct Canvas {
     scale: f32,
     pub width: i32,
     pub height: i32,
+    icon_font: &'static str,
     logo: HICON,
     logo_big: HICON,
     rob: HICON,
@@ -1123,6 +1307,7 @@ impl Canvas {
                 scale,
                 width,
                 height,
+                icon_font: detect_icon_font(),
                 logo,
                 logo_big,
                 rob,
@@ -1137,7 +1322,7 @@ impl Canvas {
             Ok(canvas)
         }
     }
-    /// Release cached background buffer when window hides to tray (~2 MB saved at 150% DPI!).
+    /// Release cached background buffer when window hides to tray (~2 MB saved at 150% DPI).
     pub fn trim_cache(&mut self) {
         self.bg_cache.clear();
         self.bg_cache.shrink_to_fit();
@@ -1175,7 +1360,7 @@ impl Canvas {
     }
     pub fn select_icon(&mut self, v: &View) {
         destroy(self.other);
-        self.other = if v.rob() {
+        self.other = if v.rob() && !self.rob.is_null() {
             null_mut()
         } else {
             self.extract_icon(&v.path, 42)
@@ -1186,7 +1371,7 @@ impl Canvas {
             destroy(h);
         }
         for g in v.games.iter().take(5) {
-            let h = if games::is_rob_run(g) {
+            let h = if games::is_rob_run(g) && !self.rob.is_null() {
                 null_mut()
             } else {
                 self.extract_icon(g, 36)
@@ -1232,7 +1417,7 @@ impl Canvas {
             return f;
         }
         let name = if weight == 0 {
-            "Segoe Fluent Icons"
+            self.icon_font
         } else {
             "Segoe UI"
         };
@@ -1257,6 +1442,7 @@ impl Canvas {
         self.fonts.insert((size, weight), font);
         font
     }
+    /// Draws an HICON with true anti-aliased SDF rounded corners (zero jagged 1-bit GDI clip edges).
     fn icon(&mut self, icon: HICON, x: i32, y: i32, size: i32, rounded: bool) {
         if icon.is_null() {
             if rounded {
@@ -1264,37 +1450,74 @@ impl Canvas {
                     .rect(x as f32, y as f32, size as f32, size as f32, 10., 0x1e3040);
             }
             self.text("\u{e7fc}", (x, y, size, size), 20, 0, MINT, DT_CENTER);
-        } else {
+            return;
+        }
+        let x0 = self.px(x).max(0);
+        let y0 = self.px(y).max(0);
+        let sz = self.px(size);
+        let x1 = (x0 + sz).min(self.width);
+        let y1 = (y0 + sz).min(self.height);
+        let rw = (x1 - x0).max(0) as usize;
+        let rh = (y1 - y0).max(0) as usize;
+        let mut saved = Vec::new();
+        if rounded && rw > 0 && rh > 0 {
             unsafe {
-                let clip = if rounded {
-                    let rad = self.px((size / 3).max(10));
-                    let r = CreateRoundRectRgn(
-                        self.px(x),
-                        self.px(y),
-                        self.px(x) + self.px(size) + 1,
-                        self.px(y) + self.px(size) + 1,
-                        rad,
-                        rad,
-                    );
-                    SelectClipRgn(self.dc, r);
-                    r
-                } else {
-                    null_mut()
-                };
-                DrawIconEx(
-                    self.dc,
-                    self.px(x),
-                    self.px(y),
-                    icon,
-                    self.px(size),
-                    self.px(size),
-                    0,
-                    null_mut(),
-                    DI_NORMAL,
-                );
-                if !clip.is_null() {
-                    SelectClipRgn(self.dc, null_mut());
-                    DeleteObject(clip);
+                GdiFlush();
+                let px =
+                    std::slice::from_raw_parts(self.bits, (self.width * self.height) as usize);
+                saved.reserve(rw * rh);
+                for py in y0..y1 {
+                    let row = (py * self.width + x0) as usize;
+                    saved.extend_from_slice(&px[row..row + rw]);
+                }
+            }
+        }
+        unsafe {
+            DrawIconEx(
+                self.dc,
+                x0,
+                y0,
+                icon,
+                sz,
+                sz,
+                0,
+                null_mut(),
+                DI_NORMAL,
+            );
+        }
+        if rounded && !saved.is_empty() {
+            let s = self.scale;
+            let r = (size as f32 * 0.24).max(7.5);
+            let cx = x as f32 + size as f32 * 0.5;
+            let cy = y as f32 + size as f32 * 0.5;
+            let h = size as f32 * 0.5 - r;
+            unsafe {
+                GdiFlush();
+                let px =
+                    std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize);
+                for dy_i in 0..rh {
+                    let py = y0 + dy_i as i32;
+                    let v = (py as f32 + 0.5) / s;
+                    let dy = (v - cy).abs() - h;
+                    if dy <= 0. {
+                        continue;
+                    }
+                    let row = (py * self.width + x0) as usize;
+                    for dx_i in 0..rw {
+                        let px_x = x0 + dx_i as i32;
+                        let u = (px_x as f32 + 0.5) / s;
+                        let dx = (u - cx).abs() - h;
+                        if dx <= 0. {
+                            continue;
+                        }
+                        let d = (dx * dx + dy * dy).sqrt();
+                        let cov = ((r - d) * s + 0.5).clamp(0., 1.);
+                        if cov < 1. {
+                            let bg = saved[dy_i * rw + dx_i];
+                            let fg = px[row + dx_i];
+                            px[row + dx_i] = mix(bg, fg, cov);
+                        }
+                    }
                 }
             }
         }
@@ -1309,7 +1532,6 @@ impl Canvas {
         align: u32,
     ) -> i32 {
         let (x, y, w, h) = area;
-        // Stack UTF-16 buffer avoids per-call heap Vec allocation in 99.9% of labels.
         let mut stack = [0u16; 256];
         let mut heap = Vec::new();
         let mut count = 0usize;
@@ -1333,6 +1555,12 @@ impl Canvas {
         };
 
         let font = self.get_font(size, weight);
+        // Never OR DT_END_ELLIPSIS with DT_PATH_ELLIPSIS or DT_CALCRECT!
+        let ellipsis = if align & (DT_PATH_ELLIPSIS | DT_CALCRECT) != 0 {
+            0
+        } else {
+            DT_END_ELLIPSIS
+        };
         unsafe {
             let old = SelectObject(self.dc, font);
             SetTextColor(self.dc, colorref(rgb));
@@ -1347,7 +1575,7 @@ impl Canvas {
                 ptr,
                 len,
                 &mut rect,
-                align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | ellipsis,
             );
             SelectObject(self.dc, old);
             self.logical(rect.right - rect.left)
@@ -1365,7 +1593,11 @@ impl Canvas {
                 (252, 10, 42, 42),
                 19,
                 0,
-                if v.hot == Item::Gear { MINT } else { TEXT },
+                if v.hot == Item::Gear || v.focus == Item::Gear {
+                    MINT
+                } else {
+                    TEXT
+                },
                 DT_CENTER,
             );
         } else if v.page == Page::Activate {
@@ -1380,7 +1612,7 @@ impl Canvas {
                     Page::Admin => "Админка",
                     _ => "Настройки",
                 },
-                (61, 10, 140, 42),
+                (61, 10, 130, 42),
                 20,
                 600,
                 TEXT,
@@ -1388,14 +1620,7 @@ impl Canvas {
             );
             if v.page == Page::Settings {
                 if v.is_admin {
-                    self.text(
-                        "Админка  ›",
-                        (196, 16, 98, 30),
-                        12,
-                        600,
-                        MINT,
-                        DT_CENTER,
-                    );
+                    self.text("Админка  ›", (196, 16, 98, 30), 12, 600, MINT, DT_CENTER);
                 } else {
                     let term = if v.days_left < 0 {
                         "∞".into()
@@ -1403,7 +1628,7 @@ impl Canvas {
                         format!("{} дн.", v.days_left)
                     };
                     let tag = format!("v{} · {term}", env!("CARGO_PKG_VERSION"));
-                    self.text(&tag, (168, 10, 128, 42), 12, 500, MUTE, DT_RIGHT);
+                    self.text(&tag, (194, 10, 102, 42), 12, 500, MUTE, DT_RIGHT);
                 }
             }
         }
@@ -1432,6 +1657,7 @@ impl Canvas {
                 } else {
                     0
                 };
+                let focused = v.focus == Item::CodeBox;
                 if v.code_input.is_empty() {
                     self.text(
                         "ROB-XXXX-XXXX",
@@ -1441,13 +1667,14 @@ impl Canvas {
                         0x55667a,
                         DT_LEFT,
                     );
-                    if v.anim.caret_on && !v.activate_busy {
-                        self.surface().rect(45. + shake as f32, 252., 2., 22., 1., MINT);
+                    if focused && v.anim.caret_on && !v.activate_busy {
+                        self.surface()
+                            .rect(45. + shake as f32, 252., 2., 22., 1., MINT);
                     }
                 } else {
                     let tw = self
                         .text(&v.code_input, (0, 0, 218, 50), 18, 600, TEXT, DT_CALCRECT)
-                        .min(214);
+                        .min(212);
                     self.text(
                         &v.code_input,
                         (46 + shake, 238, 218, 50),
@@ -1456,7 +1683,7 @@ impl Canvas {
                         TEXT,
                         DT_LEFT,
                     );
-                    if v.anim.caret_on && !v.activate_busy && v.code_input.len() < 13 {
+                    if focused && v.anim.caret_on && !v.activate_busy {
                         self.surface()
                             .rect((46 + shake + tw + 2) as f32, 252., 2., 22., 1., MINT);
                     }
@@ -1466,7 +1693,7 @@ impl Canvas {
                     (272 + shake, 245, 80, 36),
                     13,
                     600,
-                    MINT,
+                    if v.activate_busy { MUTE } else { MINT },
                     DT_CENTER,
                 );
                 let ready = v.code_input.len() >= 8;
@@ -1479,7 +1706,13 @@ impl Canvas {
                     (30, 312, 330, 54),
                     16,
                     600,
-                    if ready || v.activate_busy { DARK } else { 0x89aba8 },
+                    if v.activate_busy {
+                        MINT
+                    } else if ready {
+                        DARK
+                    } else {
+                        0x89aba8
+                    },
                     DT_CENTER,
                 );
                 if !v.activate_err.is_empty() {
@@ -1514,11 +1747,10 @@ impl Canvas {
                     };
                     self.text(&banner, (44, 56, 302, 30), 13, 600, col, DT_CENTER);
                 }
-                let pt = ease_out(v.anim.power_t);
+                let pt = smoothstep(v.anim.power_t);
                 let label = match v.mode {
                     Mode::Running => "Отключить",
-                    Mode::Checking => "Подключение",
-                    Mode::WaitingVpn | Mode::Reconnecting => "Отмена",
+                    Mode::Checking | Mode::WaitingVpn | Mode::Reconnecting => "Отмена",
                     Mode::Stopping => "Отключение",
                     _ => "Подключить",
                 };
@@ -1534,25 +1766,26 @@ impl Canvas {
                     Mode::Idle if v.prefs & 32 != 0 => CYAN,
                     Mode::Idle => MUTE,
                     Mode::Running if v.ping != u64::MAX => MINT,
+                    Mode::Error => CORAL,
                     _ => GOLD,
                 };
-                // True centered [● Status] composition
+                // True balanced centered [● Status]
                 let n = self
-                    .text(&v.status, (0, 0, 330, 28), 15, 500, color, DT_CALCRECT)
-                    .min(330);
+                    .text(&v.status, (0, 0, 316, 28), 15, 500, color, DT_CALCRECT)
+                    .min(316);
                 let total = 7.4 + 7.0 + n as f32;
-                let sx = 195. - total * 0.5;
+                let sx = (195. - total * 0.5).max(20.);
                 self.surface().dot(sx + 3.7, 378., 3.7, color);
                 self.text(
                     &v.status,
-                    ((sx + 14.4).round() as i32, 363, n + 10, 30),
+                    ((sx + 14.4).round() as i32, 363, n + 8, 30),
                     15,
                     500,
                     color,
                     DT_LEFT,
                 );
 
-                // Clickable server chip on Home
+                // Wide clickable HomeServer chip (326px wide — never clips!)
                 let srv = v.chosen_server();
                 let mut sub = if v.selected_server == "auto" && v.mode != Mode::Running {
                     format!("Авто · {}", srv.name)
@@ -1575,9 +1808,14 @@ impl Canvas {
                 } else {
                     MUTE
                 };
-                self.text(&sub, (74, 395, 242, 24), 13, 500, sub_col, DT_CENTER);
+                self.text(&sub, (38, 395, 314, 24), 13, 500, sub_col, DT_CENTER);
 
-                self.icon(if v.rob() { self.rob } else { self.other }, 39, 456, 42, true);
+                let game_ic = if v.rob() && !self.rob.is_null() {
+                    self.rob
+                } else {
+                    self.other
+                };
+                self.icon(game_ic, 39, 456, 42, true);
                 let name = v.game_name();
                 self.text(&name, (96, 452, 212, 50), 17, 600, TEXT, DT_LEFT);
                 if !v.can_select() {
@@ -1598,24 +1836,24 @@ impl Canvas {
                 } else {
                     self.text(
                         "\u{e74a}",
-                        (24, 70, 48, 46),
-                        17,
+                        (24, 73, 44, 40),
+                        16,
                         0,
                         highlight(Item::Up),
                         DT_CENTER,
                     );
                     self.text(
                         &f.path.to_string_lossy(),
-                        (78, 70, 232, 46),
-                        14,
+                        (76, 73, 238, 40),
+                        13,
                         500,
                         MUTE,
                         DT_LEFT | DT_PATH_ELLIPSIS,
                     );
                     self.text(
                         "\u{e7f8}",
-                        (318, 70, 48, 46),
-                        18,
+                        (322, 73, 44, 40),
+                        17,
                         0,
                         highlight(Item::Drives),
                         DT_CENTER,
@@ -1661,7 +1899,7 @@ impl Canvas {
                 if f.more || f.offset > 0 {
                     self.text(
                         &format!("{} – {}", f.offset + 1, f.offset + f.rows.len()),
-                        (95, 410, 200, 52),
+                        (95, 416, 200, 40),
                         14,
                         400,
                         MUTE,
@@ -1671,8 +1909,8 @@ impl Canvas {
                 if f.more {
                     self.text(
                         "\u{e76c}",
-                        (302, 410, 64, 52),
-                        17,
+                        (302, 416, 64, 40),
+                        16,
                         0,
                         highlight(Item::Next),
                         DT_CENTER,
@@ -1681,8 +1919,8 @@ impl Canvas {
                 if f.offset > 0 {
                     self.text(
                         "\u{e76b}",
-                        (24, 410, 64, 52),
-                        17,
+                        (24, 416, 64, 40),
+                        16,
                         0,
                         highlight(Item::Prev),
                         DT_CENTER,
@@ -1693,8 +1931,7 @@ impl Canvas {
                 let shown = v.games.len().min(5);
                 for (i, g) in v.games.iter().take(shown).enumerate() {
                     let y = 76 + 68 * i as i32;
-                    let is_rob = games::is_rob_run(g);
-                    let icon = if is_rob {
+                    let icon = if games::is_rob_run(g) && !self.rob.is_null() {
                         self.rob
                     } else {
                         self.game_icons.get(i).copied().unwrap_or(null_mut())
@@ -1748,15 +1985,17 @@ impl Canvas {
                 );
                 for (i, srv) in v.servers.iter().take(4).enumerate() {
                     let y = 144 + 68 * i as i32;
-                    self.text(&srv.name, (86, y + 8, 162, 24), 15, 600, TEXT, DT_LEFT);
+                    let selected = v.selected_server.eq_ignore_ascii_case(&srv.id);
+                    let left_w = if selected { 148 } else { 174 };
+                    self.text(&srv.name, (86, y + 8, left_w, 24), 15, 600, TEXT, DT_LEFT);
                     let kind = if srv.cloak_psk.is_some() {
-                        "Защита от блокировок"
+                        "Анти-DPI"
                     } else {
-                        "Игровой маршрут"
+                        "Игровой"
                     };
                     self.text(
                         &format!("{}  ·  {kind}", srv.city),
-                        (86, y + 31, 200, 20),
+                        (86, y + 31, left_w, 20),
                         12,
                         400,
                         MUTE,
@@ -1769,12 +2008,8 @@ impl Canvas {
                             n if n <= 65 => (format!("{n} мс"), MINT),
                             n => (format!("{n} мс"), GOLD),
                         };
-                        let rx = if v.selected_server.eq_ignore_ascii_case(&srv.id) {
-                            234
-                        } else {
-                            260
-                        };
-                        self.text(&ptxt, (rx, y + 17, 84, 24), 14, 600, pcol, DT_RIGHT);
+                        let rx = if selected { 240 } else { 266 };
+                        self.text(&ptxt, (rx, y + 17, 78, 24), 14, 600, pcol, DT_RIGHT);
                     }
                 }
                 if v.is_admin {
@@ -1802,7 +2037,7 @@ impl Canvas {
                     "В трей при подключении",
                     "Автоподключение при игре",
                     "Отключать после игры",
-                    "Только Европа (~50 мс)",
+                    "Только Европа (ROB RUN)",
                     "Маскировка (анти-DPI)",
                     "Анти-потери (страховка)",
                 ]
@@ -1817,16 +2052,17 @@ impl Canvas {
                 } else {
                     srv.name.clone()
                 };
-                if v.redundant {
-                    srv_label.push_str(" · Анти-потери");
-                } else if v.cloaked {
-                    srv_label.push_str(" · DPI");
-                } else if v.prefs & 8 != 0 {
+                if v.prefs & 8 != 0 {
                     srv_label.push_str(" · EU");
                 }
-                self.text(&srv_label, (75, 309, 192, 38), 13, 600, TEXT, DT_LEFT);
+                if v.redundant || (v.mode != Mode::Running && v.prefs & 64 != 0) {
+                    srv_label.push_str(" · ×2");
+                } else if v.cloaked || (v.mode != Mode::Running && v.prefs & 16 != 0) {
+                    srv_label.push_str(" · DPI");
+                }
+                self.text(&srv_label, (75, 309, 174, 38), 13, 600, TEXT, DT_LEFT);
                 if v.can_select() {
-                    self.text("Выбрать", (264, 309, 70, 38), 13, 500, MUTE, DT_RIGHT);
+                    self.text("Выбрать", (254, 309, 80, 38), 13, 500, MUTE, DT_RIGHT);
                 } else {
                     let (latency, lat_color) = match v.ping {
                         0 => ("—".into(), MINT),
@@ -1864,7 +2100,7 @@ impl Canvas {
                         "—".into()
                     };
                     self.text(&range, (270, 357, 76, 20), 12, 600, TEXT, DT_RIGHT);
-                    let loss_pct = (lost_cnt * 100) / slice.len();
+                    let loss_pct = (lost_cnt * 100 + slice.len() / 2) / slice.len();
                     self.text(
                         &format!("пот. {loss_pct}%"),
                         (270, 381, 76, 20),
@@ -1874,7 +2110,7 @@ impl Canvas {
                         DT_RIGHT,
                     );
                 }
-                self.text("Пинг до Европы", (44, 410, 126, 38), 14, 500, TEXT, DT_LEFT);
+                self.text("Пинг до Европы", (44, 410, 120, 38), 14, 500, TEXT, DT_LEFT);
                 let bench_disp: String;
                 let (bench_str, bench_col) = if v.bench_text.is_empty() {
                     ("Сравнить  ›", MINT)
@@ -1887,11 +2123,11 @@ impl Canvas {
                     bench_disp = format!("{}  ↻", v.bench_text);
                     (bench_disp.as_str(), MINT)
                 };
-                self.text(bench_str, (166, 410, 180, 38), 13, 600, bench_col, DT_RIGHT);
+                self.text(bench_str, (170, 410, 176, 38), 13, 600, bench_col, DT_RIGHT);
                 if v.lost > 0 {
                     self.text(
                         &format!("Ошибки {} · ↑{} ↓{}", v.lost, v.sent, v.received),
-                        (44, 452, 212, 38),
+                        (44, 452, 200, 38),
                         13,
                         500,
                         GOLD,
@@ -1900,7 +2136,7 @@ impl Canvas {
                 } else if v.sent > 0 || v.received > 0 {
                     self.text(
                         &format!("↑ {}   ↓ {} пкт", v.sent, v.received),
-                        (44, 452, 208, 38),
+                        (44, 452, 200, 38),
                         13,
                         500,
                         MUTE,
@@ -1909,7 +2145,7 @@ impl Canvas {
                 } else {
                     self.text("Память", (44, 452, 114, 38), 14, 400, MUTE, DT_LEFT);
                 }
-                self.text(&v.ram, (250, 452, 96, 38), 14, 500, TEXT, DT_RIGHT);
+                self.text(&v.ram, (252, 452, 94, 38), 14, 500, TEXT, DT_RIGHT);
 
                 // Bottom utility pills
                 self.text(
@@ -1917,11 +2153,16 @@ impl Canvas {
                     (28, 500, 182, 34),
                     12,
                     500,
-                    if v.hot == Item::CopyDiag { MINT } else { TEXT },
+                    if v.hot == Item::CopyDiag || v.focus == Item::CopyDiag {
+                        MINT
+                    } else {
+                        TEXT
+                    },
                     DT_CENTER,
                 );
                 if v.profile_code == "OWNER-LAPTOP" {
-                    self.text("Владелец  ·  ∞", (226, 500, 136, 34), 12, 500, MINT, DT_CENTER);
+                    let tag = format!("v{}  ·  ∞", env!("CARGO_PKG_VERSION"));
+                    self.text(&tag, (226, 500, 136, 34), 12, 500, MUTE, DT_CENTER);
                 } else if !v.can_select() {
                     let term = if v.days_left < 0 {
                         "Ключ  ·  ∞".into()
@@ -1935,7 +2176,11 @@ impl Canvas {
                         (226, 500, 136, 34),
                         12,
                         500,
-                        if v.hot == Item::ChangeKey { GOLD } else { MUTE },
+                        if v.hot == Item::ChangeKey || v.focus == Item::ChangeKey {
+                            GOLD
+                        } else {
+                            MUTE
+                        },
                         DT_CENTER,
                     );
                 }
@@ -1962,6 +2207,7 @@ impl Canvas {
                 }
 
                 // Create invite controls
+                let name_focused = v.focus == Item::AdminName;
                 if v.admin_name.is_empty() {
                     self.text(
                         "Имя друга (напр. Дима)",
@@ -1971,7 +2217,7 @@ impl Canvas {
                         0x5d6e82,
                         DT_LEFT,
                     );
-                    if v.anim.caret_on && !v.admin_busy {
+                    if name_focused && v.anim.caret_on && !v.admin_busy {
                         self.surface().rect(45., 133., 1.8, 16., 0.9, MINT);
                     }
                 } else {
@@ -1979,17 +2225,24 @@ impl Canvas {
                         .text(&v.admin_name, (0, 0, 194, 34), 13, 500, TEXT, DT_CALCRECT)
                         .min(190);
                     self.text(&v.admin_name, (46, 124, 194, 34), 13, 500, TEXT, DT_LEFT);
-                    if v.anim.caret_on && !v.admin_busy {
+                    if name_focused && v.anim.caret_on && !v.admin_busy {
                         self.surface()
                             .rect((46 + tw + 2) as f32, 133., 1.8, 16., 0.9, MINT);
                     }
                 }
+                let ready = !v.admin_name.trim().is_empty();
                 self.text(
                     if v.admin_busy { "…" } else { "+ Ключ" },
                     (256, 124, 98, 34),
                     13,
                     600,
-                    DARK,
+                    if v.admin_busy {
+                        MINT
+                    } else if ready {
+                        DARK
+                    } else {
+                        0x89aba8
+                    },
                     DT_CENTER,
                 );
                 for (days, label, x, w) in [
@@ -2034,14 +2287,15 @@ impl Canvas {
                     } else {
                         row.label.as_str()
                     };
+                    let term = if row.days_left < 0 {
+                        "∞".into()
+                    } else {
+                        format!("{}д", row.days_left)
+                    };
                     let badge = if row.online {
-                        "онлайн".into()
+                        format!("онлайн · {term}")
                     } else if row.status == "new" {
-                        if row.days_left < 0 {
-                            "новый · ∞".into()
-                        } else {
-                            format!("новый · {}д", row.days_left)
-                        }
+                        format!("новый · {term}")
                     } else if row.status == "revoked" {
                         "отозван".into()
                     } else if row.status == "expired" {
@@ -2062,14 +2316,21 @@ impl Canvas {
                     } else {
                         TEXT
                     };
-                    self.text(&line1, (54, y + 6, 172, 20), 13, 600, title_col, DT_LEFT);
-                    self.text(&line2, (54, y + 27, 172, 18), 11, 400, MUTE, DT_LEFT);
-
                     let confirming = v.admin_confirm.as_ref().is_some_and(|c| match c {
                         AdminPendingConfirm::Reset(code) | AdminPendingConfirm::Revoke(code) => {
                             code == &row.code
                         }
                     });
+                    let btns = admin_row_buttons(row, i);
+                    let right_edge = if confirming {
+                        220
+                    } else {
+                        btns.first().map(|(_, bx, _)| bx - 6).unwrap_or(348)
+                    };
+                    let text_w = (right_edge - 54).max(120);
+                    self.text(&line1, (54, y + 6, text_w, 20), 13, 600, title_col, DT_LEFT);
+                    self.text(&line2, (54, y + 27, text_w, 18), 11, 400, MUTE, DT_LEFT);
+
                     if confirming {
                         let prompt = match &v.admin_confirm {
                             Some(AdminPendingConfirm::Reset(_)) => "Сбросить ПК?",
@@ -2078,49 +2339,57 @@ impl Canvas {
                         self.text(prompt, (224, y + 11, 96, 30), 11, 600, TEXT, DT_CENTER);
                         self.text("×", (324, y + 11, 32, 30), 15, 600, TEXT, DT_CENTER);
                     } else {
-                        self.text(
-                            "\u{e8c8}",
-                            (232, y + 11, 28, 30),
-                            13,
-                            0,
-                            if v.hot == Item::AdminCopy(i) { MINT } else { TEXT },
-                            DT_CENTER,
-                        );
-                        if row.status != "revoked" {
-                            self.text(
-                                "+30",
-                                (264, y + 11, 30, 30),
-                                11,
-                                600,
-                                if v.hot == Item::AdminExtend(i) { MINT } else { TEXT },
-                                DT_CENTER,
-                            );
-                        }
-                        if row.status == "active" {
-                            self.text(
-                                "\u{e72c}",
-                                (298, y + 11, 26, 30),
-                                12,
-                                0,
-                                if v.hot == Item::AdminReset(i) { GOLD } else { MUTE },
-                                DT_CENTER,
-                            );
-                        }
-                        if matches!(row.status.as_str(), "new" | "active") {
-                            self.text(
-                                "\u{e711}",
-                                (328, y + 11, 28, 30),
-                                11,
-                                0,
-                                if v.hot == Item::AdminRevoke(i) { TEXT } else { CORAL },
-                                DT_CENTER,
-                            );
+                        for (item, bx, bw) in btns {
+                            let hot = v.hot == item || v.focus == item;
+                            match item {
+                                Item::AdminCopy(_) => {
+                                    self.text(
+                                        "\u{e8c8}",
+                                        (bx, y + 11, bw, 30),
+                                        13,
+                                        0,
+                                        if hot { MINT } else { TEXT },
+                                        DT_CENTER,
+                                    );
+                                }
+                                Item::AdminExtend(_) => {
+                                    self.text(
+                                        "+30",
+                                        (bx, y + 11, bw, 30),
+                                        11,
+                                        600,
+                                        if hot { MINT } else { TEXT },
+                                        DT_CENTER,
+                                    );
+                                }
+                                Item::AdminReset(_) => {
+                                    self.text(
+                                        "\u{e770}",
+                                        (bx, y + 11, bw, 30),
+                                        12,
+                                        0,
+                                        if hot { GOLD } else { MUTE },
+                                        DT_CENTER,
+                                    );
+                                }
+                                Item::AdminRevoke(_) => {
+                                    self.text(
+                                        "\u{e711}",
+                                        (bx, y + 11, bw, 30),
+                                        11,
+                                        0,
+                                        if hot { TEXT } else { CORAL },
+                                        DT_CENTER,
+                                    );
+                                }
+                                _ => (),
+                            }
                         }
                     }
                 }
 
-                // Pagination footer (hidden when toast is shown so they don't overlap)
-                if v.anim.inline_toast.is_empty() && list.len() > 4 {
+                // Pagination footer
+                if list.len() > 4 {
                     if v.admin_page > 0 {
                         self.text("‹ Назад", (24, 506, 72, 30), 12, 500, TEXT, DT_CENTER);
                     }
@@ -2140,15 +2409,30 @@ impl Canvas {
             }
         }
 
-        // Floating in-window mini-toast text
+        // Floating in-window mini-toast drawn LAST (TRUE top Z-layer, snapped cleanly to page slots!)
         if !v.anim.inline_toast.is_empty() {
-            let col = if v.anim.inline_toast_warn { GOLD } else { MINT };
+            let border = if v.anim.inline_toast_warn { GOLD } else { MINT };
+            let fill = if v.anim.inline_toast_warn {
+                0x2c2017
+            } else {
+                0x10282c
+            };
+            let (tx, ty, tw, th, tr) = match v.page {
+                Page::Admin => (24., 64., 342., 44., 17.),
+                Page::Settings => (24., 500., 342., 34., 11.),
+                _ => (28., 56., 334., 30., 15.),
+            };
+            {
+                let mut surf = self.surface();
+                surf.rect(tx, ty, tw, th, tr, border);
+                surf.rect(tx + 1., ty + 1., tw - 2., th - 2., (tr - 1.).max(1.), fill);
+            }
             self.text(
                 &v.anim.inline_toast,
-                (54, 506, 282, 30),
+                (tx as i32 + 10, ty as i32, tw as i32 - 20, th as i32),
                 12,
                 600,
-                col,
+                border,
                 DT_CENTER,
             );
         }
@@ -2275,7 +2559,7 @@ fn native_frames_and_controls() {
                     label: "Макс".into(),
                     status: "new".into(),
                     ip: String::new(),
-                    days_left: 30,
+                    days_left: -1,
                     online: false,
                     ago: -1,
                 },
@@ -2294,7 +2578,7 @@ fn native_frames_and_controls() {
         preview(&mut c, "admin", dpi);
         v.page(Page::Home);
         v.update = Some(updater::ReleaseInfo {
-            version: "1.1.0".into(),
+            version: "1.1.1".into(),
             sha256: "0".repeat(64),
             size: 1_200_000,
             notes: "Улучшения".into(),

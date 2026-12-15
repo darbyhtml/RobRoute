@@ -31,7 +31,7 @@ impl Folder {
             }
             f.rows = f.rows.into_iter().skip(offset).collect();
         } else if let Ok(files) = std::fs::read_dir(&f.path) {
-            f.rows = files
+            let mut all: Vec<(PathBuf, bool)> = files
                 .flatten()
                 .filter_map(|file| {
                     let ty = file.file_type().ok()?;
@@ -43,9 +43,25 @@ impl Folder {
                         None
                     }
                 })
-                .skip(offset)
-                .take(PAGE + 1)
                 .collect();
+            all.sort_by(|a, b| {
+                b.1.cmp(&a.1).then_with(|| {
+                    let na = a
+                        .0
+                        .file_name()
+                        .unwrap_or(a.0.as_os_str())
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    let nb = b
+                        .0
+                        .file_name()
+                        .unwrap_or(b.0.as_os_str())
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    na.cmp(&nb)
+                })
+            });
+            f.rows = all.into_iter().skip(offset).take(PAGE + 1).collect();
         } else {
             f.error = true
         }
@@ -86,12 +102,15 @@ impl App {
         let (path, offset) = match item {
             Item::Browse => {
                 let parent = self.v.path.parent().unwrap_or(Path::new(""));
-                let base = if self.v.rob() {
+                let mut cur = if self.v.rob() {
                     parent.parent().unwrap_or(parent)
                 } else {
                     parent
                 };
-                (base.to_owned(), 0)
+                while !cur.as_os_str().is_empty() && !cur.is_dir() {
+                    cur = cur.parent().unwrap_or(Path::new(""));
+                }
+                (cur.to_owned(), 0)
             }
             Item::Up => (dir.path.parent().unwrap_or(Path::new("")).to_owned(), 0),
             Item::Drives => (PathBuf::new(), 0),
@@ -102,7 +121,7 @@ impl App {
                 if !folder {
                     match validated(path.clone()) {
                         Ok(path) => self.select(path),
-                        Err(_) => self.v.fail("Файл игры недоступен"),
+                        Err(_) => self.v.anim.flash_toast("Файл игры недоступен", true),
                     }
                     return;
                 }

@@ -286,7 +286,12 @@ fn main() -> ExitCode {
         } else if arg.is_empty() || updated {
             games::load_last()
         } else {
-            PathBuf::from(arg)
+            let p = PathBuf::from(arg);
+            if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                p
+            } else {
+                games::load_last()
+            }
         };
         ui::show(path, play, updated)
     };

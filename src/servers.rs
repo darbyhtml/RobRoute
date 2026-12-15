@@ -172,10 +172,20 @@ fn load_remote_cache() -> Vec<Server> {
     text.lines().filter_map(parse_line).collect()
 }
 
+pub fn clear_remote_cache() {
+    if let Some(path) = cache_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub fn load_all() -> Vec<Server> {
     let mut list = load_remote_cache();
     if list.is_empty() {
-        list.push(default_server());
+        let mut def = default_server();
+        if let Some(p) = crate::profile::load() {
+            def.cloak_psk = p.cloak_psk;
+        }
+        list.push(def);
     }
     if let Some(path) = config_path()
         && let Ok(text) = fs::read_to_string(path)

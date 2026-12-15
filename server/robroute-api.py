@@ -647,7 +647,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "ip": r["tunnel_ip"] or "",
                                     "days_left": days_left_of(r["expires_at"], now)
                                     if st == "active"
-                                    else (r["max_days"] if st == "new" else 0),
+                                    else ((-1 if int(r["max_days"] or 0) <= 0 else int(r["max_days"])) if st == "new" else 0),
                                     "online": is_online,
                                     "ago": ago,
                                 }
@@ -677,24 +677,61 @@ class Handler(BaseHTTPRequestHandler):
                         code = str(data.get("code", "")).strip().upper()
                         days = int(data.get("days", 30))
                         row = conn.execute("SELECT * FROM keys WHERE code=?", (code,)).fetchone()
-                        if not row or row["status"] == "owner" or days <= 0 or days > 3650:
+                        if not row or row["status"] in ("owner", "revoked") or days <= 0 or days > 3650:
                             status_code, resp_obj = 400, {"ok": False, "error": "Неверный ключ или срок"}
+                        elif (row["status"] == "active" and int(row["expires_at"] or 0) <= 0) or (
+                            row["status"] == "new" and int(row["max_days"] or 0) <= 0
+                        ):
+                            status_code, resp_obj = 400, {"ok": False, "error": "Ключ уже бессрочный"}
+                        elif row["status"] == "new":
+                            new_max = int(row["max_days"] or 0) + days
+                            conn.execute(
+                                "UPDATE keys SET max_days=? WHERE code=?",
+                                (new_max, code),
+                            )
+                            conn.commit()
+                            resp_obj = {"ok": True, "expires_at": 0, "days_left": new_max}
                         else:
                             base = max(now, int(row["expires_at"] or 0))
                             new_exp = base + days * 86400
                             new_st = row["status"]
+                            tip = row["tunnel_ip"] or ""
+                            pub = row["pubkey"] or ""
                             if new_st == "expired":
-                                new_st = "new" if not row["hwid"] else "active"
-                            conn.execute(
-                                "UPDATE keys SET status=?, expires_at=?, max_days=CASE WHEN status='new' THEN max_days+? ELSE max_days END WHERE code=?",
-                                (new_st, new_exp, days, code),
-                            )
-                            conn.commit()
-                            resp_obj = {
-                                "ok": True,
-                                "expires_at": new_exp,
-                                "days_left": days_left_of(new_exp, now),
-                            }
+                                if pub:
+                                    if not tip:
+                                        tip = allocate_ip(conn) or ""
+                                    if not tip:
+                                        status_code, resp_obj = 503, {"ok": False, "error": "Нет свободных слотов"}
+                                        new_st = ""
+                                    else:
+                                        new_st = "active"
+                                        subprocess.run(
+                                            ["wg", "set", "rrgame", "peer", pub, "allowed-ips", f"{tip}/32"],
+                                            check=False,
+                                        )
+                                else:
+                                    # Peer was wiped on expiry: reset to fresh 'new' key with extended term
+                                    conn.execute(
+                                        "UPDATE keys SET status='new', hwid='', pubkey='', tunnel_ip='', expires_at=0, max_days=? WHERE code=?",
+                                        (days, code),
+                                    )
+                                    conn.commit()
+                                    resp_obj = {"ok": True, "expires_at": 0, "days_left": days}
+                                    new_st = ""
+                            if new_st:
+                                conn.execute(
+                                    "UPDATE keys SET status=?, tunnel_ip=?, expires_at=? WHERE code=?",
+                                    (new_st, tip, new_exp, code),
+                                )
+                                conn.commit()
+                                if row["status"] == "expired" and new_st == "active":
+                                    sync_wg_conf(conn)
+                                resp_obj = {
+                                    "ok": True,
+                                    "expires_at": new_exp,
+                                    "days_left": days_left_of(new_exp, now),
+                                }
                     elif self.path == "/api/admin/revoke":
                         code = str(data.get("code", "")).strip().upper()
                         row = conn.execute("SELECT * FROM keys WHERE code=?", (code,)).fetchone()

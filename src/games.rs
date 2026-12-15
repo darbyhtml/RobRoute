@@ -8,7 +8,7 @@ use std::{
 };
 use windows_sys::Win32::System::Registry::*;
 
-const MAX_GAMES: usize = 6;
+const MAX_GAMES: usize = 5;
 
 struct KnownGame {
     name: &'static str,
@@ -206,7 +206,10 @@ fn steam_libraries() -> Vec<PathBuf> {
 fn discover_installed() -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
     fn add(found: &mut Vec<PathBuf>, p: PathBuf) {
-        if p.is_file() && !found.iter().any(|x| eq_path(x, &p)) {
+        if p.is_file()
+            && !found.iter().any(|x| eq_path(x, &p))
+            && !found.iter().any(|x| display_name(x) == display_name(&p))
+        {
             found.push(p);
         }
     }

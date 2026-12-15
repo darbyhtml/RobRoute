@@ -107,10 +107,16 @@ pub fn known_vpn_ip(ip: Ipv4Addr) -> bool {
     ip == crate::servers::default_ip()
 }
 pub fn is_vpn_interface(if_type: u32, descr: &str) -> bool {
-    if matches!(if_type, IF_TYPE_PPP | IF_TYPE_TUNNEL) {
+    let lower = descr.to_ascii_lowercase();
+    if if_type == IF_TYPE_PPP {
+        // Do NOT flag home broadband PPPoE adapters (very common on Russian ISPs) as foreign VPN!
+        return !(lower.contains("pppoe")
+            || lower.contains("broadband")
+            || lower.contains("высокоскорост"));
+    }
+    if if_type == IF_TYPE_TUNNEL {
         return true;
     }
-    let lower = descr.to_ascii_lowercase();
     [
         "wireguard",
         "wintun",
@@ -124,6 +130,10 @@ pub fn is_vpn_interface(if_type: u32, descr: &str) -> bool {
         "outline",
         "tailscale",
         "cloudflare warp",
+        "pptp",
+        "l2tp",
+        "sstp",
+        "ikev2",
         "vpn",
     ]
     .iter()

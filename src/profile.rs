@@ -665,18 +665,40 @@ pub fn load() -> Option<Profile> {
     None
 }
 
-/// Smart invite code extractor: finds ROB-XXXX-XXXX anywhere inside a pasted Telegram message!
+/// Smart invite code extractor: finds ROB-XXXX-XXXX anywhere inside a pasted Telegram message
+/// without ever getting fooled by the word "RobRoute"!
 pub fn extract_code(input: &str) -> String {
     let upper = input.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let is_boundary_before = |idx: usize| -> bool {
+        idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric()
+    };
+    let is_boundary_after = |idx: usize| -> bool {
+        idx >= bytes.len() || !bytes[idx].is_ascii_alphanumeric()
+    };
+    // Pass 1: strict hyphenated ROB-XXXX-XXXX token with word boundaries
     for (i, _) in upper.char_indices() {
-        if upper[i..].starts_with("ROB") {
-            let tail: String = upper[i + 3..]
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(8)
-                .collect();
-            if tail.len() == 8 {
-                return format!("ROB-{}-{}", &tail[..4], &tail[4..8]);
+        if upper[i..].starts_with("ROB-") && is_boundary_before(i) && i + 13 <= bytes.len() {
+            let s = &bytes[i..i + 13];
+            if s[8] == b'-'
+                && s[4..8].iter().all(|b| b.is_ascii_alphanumeric())
+                && s[9..13].iter().all(|b| b.is_ascii_alphanumeric())
+                && is_boundary_after(i + 13)
+            {
+                return upper[i..i + 13].to_owned();
+            }
+        }
+    }
+    // Pass 2: compact ROBXXXXXXXX (11 alnum chars, explicitly ignoring "ROBROUTE...")
+    for (i, _) in upper.char_indices() {
+        if upper[i..].starts_with("ROB")
+            && !upper[i..].starts_with("ROBROUTE")
+            && is_boundary_before(i)
+            && i + 11 <= bytes.len()
+        {
+            let s = &bytes[i..i + 11];
+            if s[3..11].iter().all(|b| b.is_ascii_alphanumeric()) && is_boundary_after(i + 11) {
+                return format!("ROB-{}-{}", &upper[i + 3..i + 7], &upper[i + 7..i + 11]);
             }
         }
     }
@@ -943,6 +965,14 @@ fn smart_code_extraction_and_safe_json_parsing() {
     assert_eq!(
         extract_code("Привет! Вот твой ключ: ROB-7X9K-M2Q4, скачай установщик"),
         "ROB-7X9K-M2Q4"
+    );
+    assert_eq!(
+        extract_code("Привет! Скачай RobRoute-Setup.exe и введи ключ ROB-7X9K-M2Q4"),
+        "ROB-7X9K-M2Q4"
+    );
+    assert_eq!(
+        extract_code("Скачай RobRoute, твой код rob9p2wl5t8!"),
+        "ROB-9P2W-L5T8"
     );
     assert_eq!(hwid().len(), 64);
     // Ensure top-level JSON scanner is NOT fooled by fake keys inside string values!
