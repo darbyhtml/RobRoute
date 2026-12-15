@@ -1,0 +1,450 @@
+use crate::{
+    driver::{Address, Driver},
+    owners,
+    packet::{self, Flow},
+    vpn::Vpn,
+};
+use std::{
+    collections::HashMap,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+    },
+    thread,
+    time::{Duration, Instant},
+};
+type Mapped = ([u8; 4], Address, Instant);
+
+const PROBE_WINDOW: usize = 30;
+
+#[derive(Default)]
+struct ProbeStats {
+    pending: Option<(u32, Instant)>,
+    missed_streak: u8,
+    // Ring buffer of last PROBE_WINDOW probe outcomes: None = lost, Some(rtt_ms) = ok
+    history: [Option<u16>; PROBE_WINDOW],
+    count: usize,
+    cursor: usize,
+}
+impl ProbeStats {
+    fn record(&mut self, sample: Option<u16>) -> (u64, u64) {
+        self.history[self.cursor] = sample;
+        self.cursor = (self.cursor + 1) % PROBE_WINDOW;
+        if self.count < PROBE_WINDOW {
+            self.count += 1;
+        }
+        let mut lost = 0usize;
+        let mut prev: Option<u16> = None;
+        let mut diffs = 0u64;
+        let mut pairs = 0u64;
+        let start = if self.count == PROBE_WINDOW {
+            self.cursor
+        } else {
+            0
+        };
+        for offset in 0..self.count {
+            let idx = (start + offset) % PROBE_WINDOW;
+            match self.history[idx] {
+                None => lost += 1,
+                Some(rtt) => {
+                    if let Some(p) = prev {
+                        diffs += rtt.abs_diff(p) as u64;
+                        pairs += 1;
+                    }
+                    prev = Some(rtt);
+                }
+            }
+        }
+        let loss_pct = if self.count > 0 {
+            ((lost * 100 + self.count / 2) / self.count) as u64
+        } else {
+            0
+        };
+        let jitter = if pairs > 0 {
+            (diffs + pairs / 2) / pairs
+        } else {
+            0
+        };
+        (jitter, loss_pct)
+    }
+}
+
+#[derive(Default)]
+pub struct Route {
+    driver: OnceLock<Weak<Driver>>,
+    vpn: OnceLock<Weak<Vpn>>,
+    stopping: AtomicBool,
+    finished: AtomicBool,
+    inbound: Mutex<HashMap<Flow, Mapped>>,
+    pub sent: AtomicU64,
+    pub received: AtomicU64,
+    pub direct: AtomicU64,
+    pub dropped: AtomicU64,
+    pub pid: AtomicU64,
+    pub eu_only: AtomicBool,
+    pub is_rob_run: AtomicBool,
+    pub syn_out: AtomicU64,
+    pub tcp_in: AtomicU64,
+    pub tcp_out: AtomicU64,
+    probe: Mutex<ProbeStats>,
+    bench: Mutex<Option<(u32, [u8; 4], Instant, std::sync::mpsc::SyncSender<u64>)>>,
+    pub latency: AtomicU64,
+    pub jitter: AtomicU64,
+    pub loss_pct: AtomicU64,
+}
+impl Route {
+    pub fn history(&self) -> ([u16; PROBE_WINDOW], usize) {
+        let p = self.probe.lock().unwrap();
+        let mut out = [0u16; PROBE_WINDOW];
+        let start = if p.count == PROBE_WINDOW { p.cursor } else { 0 };
+        for i in 0..p.count {
+            let idx = (start + i) % PROBE_WINDOW;
+            out[i] = p.history[idx].unwrap_or(0);
+        }
+        (out, p.count)
+    }
+    pub fn ping_target(&self, dst: [u8; 4]) -> Option<u64> {
+        let vpn = self.vpn.get()?.upgrade()?;
+        let mut samples = Vec::with_capacity(3);
+        let mut out = [0u8; 512];
+        let base = rand_core::RngCore::next_u32(&mut rand_core::OsRng);
+        for i in 0..3u32 {
+            let tag = base.wrapping_add(i);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            *self.bench.lock().unwrap() = Some((tag, dst, Instant::now(), tx));
+            if vpn.send(&packet::icmp_echo(dst, tag), &mut out).is_ok()
+                && let Ok(ms) = rx.recv_timeout(Duration::from_millis(1500))
+            {
+                samples.push(ms);
+            }
+            *self.bench.lock().unwrap() = None;
+        }
+        if samples.is_empty() {
+            return None;
+        }
+        samples.sort_unstable();
+        Some(samples[samples.len() / 2])
+    }
+    pub fn stop(&self) -> io::Result<()> {
+        self.stopping.store(true, Release);
+        if let Some(d) = self.driver.get().and_then(Weak::upgrade) {
+            d.stop_receiving()?;
+        }
+        Ok(())
+    }
+    pub fn set_redundancy(&self, on: bool) {
+        if let Some(wg) = self.vpn.get().and_then(Weak::upgrade) {
+            wg.set_redundancy(on);
+        }
+    }
+    pub fn finished(&self) -> bool {
+        self.finished.load(Acquire)
+    }
+    pub fn incoming(&self, p: &mut [u8]) {
+        if self.stopping.load(Acquire) {
+            return;
+        }
+        if p.len() == 36
+            && p[9] == 1
+            && p[20] == 0
+            && p[12..16] == packet::GW
+            && p[16..20] == packet::local_ip()
+            && &p[28..] == b"RobRoute"
+        {
+            let mut probe = self.probe.lock().unwrap();
+            if let Some((id, start)) = probe.pending
+                && p[24..28] == id.to_be_bytes()
+            {
+                let rtt = (start.elapsed().as_millis() as u64).max(1);
+                probe.pending = None;
+                probe.missed_streak = 0;
+                let (jitter, loss) = probe.record(Some(rtt.min(u16::MAX as u64) as u16));
+                self.latency.store(rtt, Relaxed);
+                self.jitter.store(jitter, Relaxed);
+                self.loss_pct.store(loss, Relaxed);
+            }
+            return;
+        }
+        if p.len() == 36
+            && p[9] == 1
+            && p[20] == 0
+            && p[16..20] == packet::local_ip()
+            && &p[28..] == b"RobRoute"
+        {
+            let mut b = self.bench.lock().unwrap();
+            if let Some((tag, dst, start, ref tx)) = *b
+                && p[12..16] == dst
+                && p[24..28] == tag.to_be_bytes()
+            {
+                let _ = tx.try_send((start.elapsed().as_millis() as u64).max(1));
+                *b = None;
+                return;
+            }
+        }
+        let Some(driver) = self.driver.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let Some(f) = Flow::from(p, false) else {
+            return;
+        };
+        if f.local != packet::local_ip() {
+            return;
+        }
+        let entry = {
+            let mut map = self.inbound.lock().unwrap();
+            if let Some(v) = map.get_mut(&f) {
+                if v.2.elapsed() < Duration::from_secs(180) {
+                    if v.2.elapsed() > Duration::from_secs(30) {
+                        v.2 = Instant::now();
+                    }
+                    Some((v.0, v.1))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((ip, addr)) = entry {
+            if f.proto == 6 {
+                self.tcp_in.fetch_add(1, Relaxed);
+            }
+            packet::rewrite(p, false, ip);
+            if driver.write(p, &addr.inbound()).is_ok() {
+                self.received.fetch_add(1, Relaxed);
+            } else {
+                self.dropped.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    pub fn start(self: &Arc<Self>, vpn: Arc<Vpn>, path: PathBuf, test: bool) -> io::Result<()> {
+        let server_ip = vpn.server_ip;
+        let d = Driver::open(test, server_ip)?;
+        let _ = self.vpn.set(Arc::downgrade(&vpn));
+        let link = Arc::downgrade(&vpn);
+        let status = Arc::downgrade(self);
+        thread::spawn(move || {
+            let mut id = 0u32;
+            let mut wait = Duration::from_millis(250);
+            loop {
+                thread::sleep(wait);
+                wait = Duration::from_secs(2);
+                let (Some(tun), Some(r)) = (link.upgrade(), status.upgrade()) else {
+                    break;
+                };
+                if r.stopping.load(Acquire) {
+                    break;
+                }
+                id = id.wrapping_add(1);
+                {
+                    let mut probe = r.probe.lock().unwrap();
+                    if probe.pending.replace((id, Instant::now())).is_some() {
+                        probe.missed_streak = probe.missed_streak.saturating_add(1);
+                        let (jitter, loss) = probe.record(None);
+                        r.jitter.store(jitter, Relaxed);
+                        r.loss_pct.store(loss, Relaxed);
+                        if probe.missed_streak >= 3 {
+                            r.latency.store(u64::MAX, Relaxed);
+                        }
+                    }
+                }
+                let _ = tun.send(&packet::probe(id), &mut [0; 512]);
+            }
+        });
+        self.driver
+            .set(Arc::downgrade(&d))
+            .map_err(|_| io::Error::other("Фильтр уже запущен"))?;
+        let state = self.clone();
+        thread::spawn(move || {
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+                );
+            }
+            if let Err(e) = state.capture(&vpn, &d, path)
+                && !state.stopping.load(Acquire)
+            {
+                eprintln!("Фильтр остановился. {e}");
+            }
+            drop(d);
+            drop(vpn);
+            state.finished.store(true, Release);
+        });
+        Ok(())
+    }
+    fn capture(&self, vpn: &Vpn, d: &Driver, path: PathBuf) -> io::Result<()> {
+        let mut buf = vec![0; 65536];
+        let mut enc = vec![0; 66000];
+        let mut cache: HashMap<Flow, (bool, Instant)> = HashMap::new();
+        // UDP ownership depends on local (ip, port), not remote peer; caching per socket cuts GetExtendedUdpTable calls.
+        let mut udp_sockets: HashMap<([u8; 4], u16), (bool, Instant)> = HashMap::new();
+        let mut pids: HashMap<u32, (bool, Instant)> = HashMap::new();
+        let mut known_out: HashMap<Flow, Instant> = HashMap::new();
+        let mut table = Vec::new();
+        let mut sweep = Instant::now();
+        loop {
+            let (addr, n) = d.read(&mut buf)?;
+            let p = &mut buf[..n];
+            if self.stopping.load(Acquire) {
+                let _ = d.write(p, &addr);
+                continue;
+            }
+            // Optional EU-only mode rejects ICMP probes to Moscow EdgeCenter proxies immediately (ROB RUN profile).
+            if p.len() >= 28 && p[0] >> 4 == 4 && p[9] == 1 {
+                if !self.is_rob_run.load(Relaxed)
+                    || !self.eu_only.load(Relaxed)
+                    || !crate::proxies::is_ru_proxy([p[16], p[17], p[18], p[19]])
+                {
+                    let _ = d.write(p, &addr);
+                } else if let Some((reply, rlen)) = packet::unreachable(p, 1) {
+                    let _ = d.write(&reply[..rlen], &addr.inbound());
+                }
+                continue;
+            }
+            let Some(f) = Flow::from(p, true)
+                .filter(|f| f.public() && f.remote != vpn.server_ip.octets())
+            else {
+                let _ = d.write(p, &addr);
+                continue;
+            };
+            let now = Instant::now();
+            if now.saturating_duration_since(sweep).as_secs() >= 2 {
+                cache.retain(|_, (_, t)| *t > now);
+                udp_sockets.retain(|_, (_, t)| *t > now);
+                pids.retain(|_, (_, t)| *t > now);
+                known_out.retain(|_, t| now.saturating_duration_since(*t).as_secs() < 180);
+                self.inbound
+                    .lock()
+                    .unwrap()
+                    .retain(|_, v| now.saturating_duration_since(v.2).as_secs() < 180);
+                sweep = now;
+            }
+            // Never route an unrecognized owner, a shared UDP endpoint or a helper by name.
+            let syn = f.proto == 6 && p[(p[0] as usize & 15) * 4 + 13] & 2 != 0;
+            let selected = if f.proto == 17
+                && let Some(&(game, till)) = udp_sockets.get(&(f.local, f.port))
+                && till > now
+            {
+                game
+            } else if let Some((game, till)) = cache.get(&f)
+                && *till > now
+                && !syn
+            {
+                *game
+            } else if f.proto == 6 && !syn {
+                // Existing TCP connections keep their original path until the next SYN.
+                let game = self
+                    .inbound
+                    .lock()
+                    .unwrap()
+                    .get(&f.translated())
+                    .is_some_and(|v| v.0 == f.local);
+                if cache.len() > 8192 {
+                    cache.clear();
+                }
+                cache.insert(f, (game, now + Duration::from_millis(2500)));
+                game
+            } else {
+                let pid = owners::owner(f, &mut table).unwrap_or(0);
+                let game = if pid == 0 {
+                    false
+                } else if let Some(&(matched, till)) = pids.get(&pid)
+                    && till > now
+                {
+                    matched
+                } else {
+                    let matched = owners::matches(pid, &path);
+                    if pids.len() > 1024 {
+                        pids.clear();
+                    }
+                    pids.insert(pid, (matched, now + Duration::from_secs(2)));
+                    matched
+                };
+                if game {
+                    self.pid.store(pid as u64, Relaxed);
+                }
+                if pid != 0 {
+                    if f.proto == 17 {
+                        if udp_sockets.len() > 4096 {
+                            udp_sockets.clear();
+                        }
+                        udp_sockets.insert((f.local, f.port), (game, now + Duration::from_millis(2500)));
+                    } else {
+                        if cache.len() > 8192 {
+                            cache.clear();
+                        }
+                        cache.insert(f, (game, now + Duration::from_millis(3000)));
+                    }
+                }
+                if !game && (pid != 0 || syn) && known_out.remove(&f.translated()).is_some() {
+                    self.inbound.lock().unwrap().remove(&f.translated());
+                }
+                game
+            };
+            if !selected {
+                if d.write(p, &addr).is_err() {
+                    self.dropped.fetch_add(1, Relaxed);
+                }
+                continue;
+            }
+            // Never boomerang Moscow EdgeCenter proxies through the Netherlands VPS (ROB RUN profile).
+            if self.is_rob_run.load(Relaxed) && crate::proxies::is_ru_proxy(f.remote) {
+                if self.eu_only.load(Relaxed) && f.proto == 17 {
+                    // EU-only mode: immediately reply ICMP Port Unreachable so the game falls back to EU without timeout wait.
+                    if let Some((reply, rlen)) = packet::unreachable(p, 3) {
+                        let _ = d.write(&reply[..rlen], &addr.inbound());
+                    }
+                    continue;
+                }
+                // Default reliable mode: send RU proxy directly via local ISP (no NL boomerang).
+                if d.write(p, &addr).is_ok() {
+                    self.direct.fetch_add(1, Relaxed);
+                } else {
+                    self.dropped.fetch_add(1, Relaxed);
+                }
+                continue;
+            }
+            if syn {
+                self.syn_out.fetch_add(1, Relaxed);
+            }
+            if f.proto == 6 {
+                self.tcp_out.fetch_add(1, Relaxed);
+            }
+            let key = f.translated();
+            let need_insert = match known_out.get(&key) {
+                Some(&ts) => now.saturating_duration_since(ts).as_secs() >= 30,
+                None => true,
+            };
+            if need_insert {
+                let mut map = self.inbound.lock().unwrap();
+                if map.len() >= 4096 && !map.contains_key(&key) {
+                    self.dropped.fetch_add(1, Relaxed);
+                    continue;
+                }
+                map.insert(key, (f.local, addr, now));
+                known_out.insert(key, now);
+            }
+            packet::rewrite(p, true, packet::local_ip());
+            if vpn.send(p, &mut enc).is_ok() {
+                self.sent.fetch_add(1, Relaxed);
+            } else {
+                self.dropped.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+#[test]
+fn tunnel_metrics_jitter_and_loss() {
+    let mut s = ProbeStats::default();
+    assert_eq!(s.record(Some(40)), (0, 0));
+    assert_eq!(s.record(Some(42)), (2, 0));
+    assert_eq!(s.record(Some(40)), (2, 0));
+    assert_eq!(s.record(None), (2, 25)); // 1 lost out of 4 = 25%
+    assert_eq!(s.record(Some(40)), (1, 20)); // diffs: 2, 2, 0 -> avg 4/3 = 1, 1/5 = 20%
+}

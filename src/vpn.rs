@@ -1,0 +1,378 @@
+use crate::{
+    cloak::{Cloak, DedupWindow},
+    identity, packet,
+    servers::{self, Server},
+};
+use boringtun::{
+    noise::{Tunn, TunnResult},
+    x25519::PublicKey,
+};
+use rand_core::{OsRng, RngCore};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
+    ptr::null,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc::{self, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::CloseHandle,
+    System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    },
+};
+
+const DUP_MAX_WG: usize = 512;
+const DUP_DELAY: Duration = Duration::from_millis(2);
+
+struct DupPacket {
+    due: Instant,
+    len: u16,
+    data: [u8; 660],
+}
+
+fn high_res_sleep(wait: Duration, timer: *mut core::ffi::c_void) {
+    if !timer.is_null() {
+        let ticks_100ns = -((wait.as_nanos() / 100).max(1) as i64);
+        unsafe {
+            if SetWaitableTimer(timer, &ticks_100ns, 0, None, null(), 0) != 0 {
+                WaitForSingleObject(timer, 50);
+                return;
+            }
+        }
+    }
+    thread::sleep(wait);
+}
+
+pub struct Vpn {
+    sock: UdpSocket,
+    tun: Mutex<Tunn>,
+    cloak: Option<Cloak>,
+    tx_seq: AtomicU32,
+    redundancy: AtomicBool,
+    dup_tx: OnceLock<SyncSender<DupPacket>>,
+    pub server_ip: Ipv4Addr,
+}
+
+impl Vpn {
+    pub fn new() -> io::Result<Arc<Self>> {
+        Self::connect(&servers::default_server(), false, false)
+    }
+
+    pub fn connect(server: &Server, use_cloak: bool, redundancy: bool) -> io::Result<Arc<Self>> {
+        let psk = server.cloak_psk;
+        let cloaked = (use_cloak || redundancy) && server.cloak_port != 0 && psk.is_some();
+        let port = if cloaked {
+            server.cloak_port
+        } else {
+            server.wg_port
+        };
+        let sock = UdpSocket::bind("0.0.0.0:0")?;
+        sock.connect(SocketAddrV4::new(server.ip, port))?;
+        sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let cloak = if cloaked {
+            let mut decoy_buf = [0u8; 200];
+            for _ in 0..3 {
+                let _ = sock.send(Cloak::decoy(&mut decoy_buf));
+            }
+            Some(Cloak::from_psk(psk.unwrap()))
+        } else {
+            None
+        };
+        let engine = Tunn::new(
+            identity::key()?,
+            PublicKey::from(server.pub_key),
+            None,
+            Some(20),
+            OsRng.next_u32() >> 8,
+            None,
+        );
+        let vpn = Arc::new(Self {
+            sock,
+            tun: Mutex::new(engine),
+            cloak,
+            tx_seq: AtomicU32::new(OsRng.next_u32()),
+            redundancy: AtomicBool::new(cloaked && redundancy),
+            dup_tx: OnceLock::new(),
+            server_ip: server.ip,
+        });
+        if cloaked && redundancy {
+            vpn.ensure_pacer();
+        }
+        Ok(vpn)
+    }
+
+    fn ensure_pacer(&self) -> Option<&SyncSender<DupPacket>> {
+        if self.cloak.is_none() {
+            return None;
+        }
+        if let Some(tx) = self.dup_tx.get() {
+            return Some(tx);
+        }
+        let Ok(dup_sock) = self.sock.try_clone() else {
+            return None;
+        };
+        let (tx, rx) = mpsc::sync_channel::<DupPacket>(64);
+        if self.dup_tx.set(tx).is_ok() {
+            thread::spawn(move || {
+                let timer = unsafe {
+                    CreateWaitableTimerExW(
+                        null(),
+                        null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                while let Ok(pkt) = rx.recv() {
+                    if let Some(wait) = pkt.due.checked_duration_since(Instant::now()) {
+                        high_res_sleep(wait, timer);
+                    }
+                    let _ = dup_sock.send(&pkt.data[..pkt.len as usize]);
+                }
+                if !timer.is_null() {
+                    unsafe {
+                        CloseHandle(timer);
+                    }
+                }
+            });
+        }
+        self.dup_tx.get()
+    }
+
+    pub fn is_cloaked(&self) -> bool {
+        self.cloak.is_some()
+    }
+
+    pub fn is_redundant(&self) -> bool {
+        self.cloak.is_some() && self.redundancy.load(Relaxed)
+    }
+
+    pub fn set_redundancy(&self, on: bool) {
+        if self.cloak.is_some() {
+            if on {
+                let _ = self.ensure_pacer();
+            }
+            self.redundancy.store(on, Relaxed);
+        }
+    }
+
+    fn send_wire(&self, frame: &[u8]) -> io::Result<()> {
+        if let Some(cloak) = &self.cloak {
+            let want_dup = self.redundancy.load(Relaxed);
+            let seq = self.tx_seq.fetch_add(1, Relaxed).wrapping_add(1);
+            let mut wrapped = [0u8; 2048];
+            if let Some(pkt) = cloak.wrap_v4(frame, seq, want_dup, &mut wrapped) {
+                self.sock.send(pkt)?;
+            }
+            if want_dup
+                && frame.len() <= DUP_MAX_WG
+                && let Some(tx) = self.dup_tx.get()
+                && let Some(pkt2) = cloak.wrap_v4(frame, seq, true, &mut wrapped)
+                && pkt2.len() <= 660
+            {
+                let mut item = DupPacket {
+                    due: Instant::now() + DUP_DELAY,
+                    len: pkt2.len() as u16,
+                    data: [0; 660],
+                };
+                item.data[..pkt2.len()].copy_from_slice(pkt2);
+                let _ = tx.try_send(item);
+            }
+        } else {
+            self.sock.send(frame)?;
+        }
+        Ok(())
+    }
+
+    pub fn send(&self, packet: &[u8], out: &mut [u8]) -> io::Result<()> {
+        // Release self.tun Mutex BEFORE send_wire() to eliminate RX/TX contention jitter!
+        let res = self.tun.lock().unwrap().encapsulate(packet, out);
+        match res {
+            TunnResult::WriteToNetwork(frame) => self.send_wire(frame),
+            TunnResult::Done => Ok(()),
+            _ => Err(io::Error::other("WireGuard не принял пакет")),
+        }
+    }
+
+    pub fn receive(self: &Arc<Self>, mut callback: impl FnMut(&mut [u8]) + Send + 'static) {
+        let link = Arc::downgrade(self);
+        thread::spawn(move || {
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+                );
+            }
+            let mut raw = vec![0; 65536];
+            let mut plain = vec![0; 66000];
+            let mut tick = Instant::now();
+            let mut pieces = crate::fragments::Fragments::default();
+            let mut dedup = DedupWindow::default();
+            while let Some(s) = link.upgrade() {
+                match s.sock.recv(&mut raw) {
+                    Ok(mut n) => {
+                        let slice: &[u8] = if let Some(cloak) = &s.cloak {
+                            match cloak.unwrap_v4(&mut raw[..n], &mut dedup) {
+                                Some(inner) => inner,
+                                None => continue,
+                            }
+                        } else {
+                            &raw[..n]
+                        };
+                        let mut first = true;
+                        loop {
+                            let input = if first {
+                                first = false;
+                                slice
+                            } else {
+                                &[]
+                            };
+                            let res = s
+                                .tun
+                                .lock()
+                                .unwrap()
+                                .decapsulate(None, input, &mut plain);
+                            match res {
+                                TunnResult::WriteToNetwork(b) => {
+                                    let _ = s.send_wire(b);
+                                    n = 0;
+                                }
+                                TunnResult::WriteToTunnelV4(p, _) => {
+                                    if p.len() >= 20 && (p[6] & 0x3f != 0 || p[7] != 0) {
+                                        if let Some(mut joined) = pieces.push(p) {
+                                            callback(&mut joined)
+                                        }
+                                    } else {
+                                        callback(p)
+                                    }
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        let _ = n;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        ()
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(100)),
+                }
+                if tick.elapsed() >= Duration::from_millis(200) {
+                    let timer_res = s.tun.lock().unwrap().update_timers(&mut plain);
+                    if let TunnResult::WriteToNetwork(b) = timer_res {
+                        let _ = s.send_wire(b);
+                    }
+                    tick = Instant::now();
+                }
+            }
+        });
+    }
+}
+
+pub fn verify(s: &Arc<Vpn>, mut data: impl FnMut(&mut [u8]) + Send + 'static) -> io::Result<u128> {
+    let tag = OsRng.next_u32();
+    let (a, b) = mpsc::sync_channel(1);
+    let request = packet::probe(tag);
+    s.receive(move |p| {
+        if p.len() == 36
+            && p[9] == 1
+            && p[20] == 0
+            && p[12..16] == packet::GW
+            && p[16..20] == packet::local_ip()
+            && p[24..] == request[24..]
+        {
+            let _ = a.try_send(());
+        } else {
+            data(p)
+        }
+    });
+    let mut out = [0; 512];
+    for _ in 0..4 {
+        let start = Instant::now();
+        s.send(&request, &mut out)?;
+        if b.recv_timeout(Duration::from_millis(1200)).is_ok() {
+            return Ok(start.elapsed().as_millis());
+        }
+    }
+    Err(io::Error::other(
+        "Нет ответа через WireGuard. Проверь сеть или включи маскировку.",
+    ))
+}
+
+pub fn ping_via_temp(server: &Server, use_cloak: bool, dst: [u8; 4]) -> io::Result<(u64, bool)> {
+    let tag_base = OsRng.next_u32();
+    let (tx, rx) = mpsc::channel();
+    let mut cloaked = use_cloak && server.cloak_port != 0 && server.cloak_psk.is_some();
+    let s = Vpn::connect(server, cloaked, false)?;
+    let tx_clone = tx.clone();
+    let verified = verify(&s, move |p| {
+        if p.len() == 36
+            && p[9] == 1
+            && p[20] == 0
+            && p[12..16] == dst
+            && p[16..20] == packet::local_ip()
+            && &p[28..] == b"RobRoute"
+        {
+            let tag = u32::from_be_bytes([p[24], p[25], p[26], p[27]]);
+            let _ = tx_clone.send(tag);
+        }
+    });
+    let s = if verified.is_ok() {
+        s
+    } else if !cloaked && server.cloak_port != 0 && server.cloak_psk.is_some() {
+        cloaked = true;
+        let s2 = Vpn::connect(server, true, false)?;
+        let tx2 = tx.clone();
+        verify(&s2, move |p| {
+            if p.len() == 36
+                && p[9] == 1
+                && p[20] == 0
+                && p[12..16] == dst
+                && p[16..20] == packet::local_ip()
+                && &p[28..] == b"RobRoute"
+            {
+                let tag = u32::from_be_bytes([p[24], p[25], p[26], p[27]]);
+                let _ = tx2.send(tag);
+            }
+        })?;
+        s2
+    } else {
+        return Err(verified.unwrap_err());
+    };
+    let mut out = [0; 512];
+    let mut samples = Vec::with_capacity(3);
+    for i in 0..3u32 {
+        let tag = tag_base.wrapping_add(i);
+        let req = packet::icmp_echo(dst, tag);
+        let start = Instant::now();
+        s.send(&req, &mut out)?;
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(rem) {
+                Ok(got) if got == tag => {
+                    samples.push((start.elapsed().as_millis() as u64).max(1));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    drop(s);
+    if samples.is_empty() {
+        return Err(io::Error::other("Нет ответа от игрового сервера через VPS"));
+    }
+    samples.sort_unstable();
+    Ok((samples[samples.len() / 2], cloaked))
+}

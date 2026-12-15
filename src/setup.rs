@@ -1,0 +1,819 @@
+//! Single-file native Windows 11 installer & uninstaller for RobRoute 1.1.
+//! Extracts RobRoute.exe, verified WinDivert.dll + WinDivert64.sys, and licenses into
+//! %LOCALAPPDATA%\Programs\RobRoute, creates Desktop & Start Menu shortcuts via native Win32 COM
+//! (zero hidden PowerShell), and registers Windows Uninstall entry.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+use sha2::{Digest, Sha256};
+use std::{
+    cell::RefCell,
+    env,
+    ffi::c_void,
+    fs, io,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+    ptr::{null, null_mut},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            },
+            LibraryLoader::GetModuleHandleW,
+            Registry::*,
+        },
+        UI::{
+            HiDpi::*,
+            Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::GUID,
+};
+
+const WIDTH: i32 = 390;
+const HEIGHT: i32 = 370;
+const TEXT: u32 = 0xf2f6ff;
+const MUTE: u32 = 0x9caabd;
+const MINT: u32 = 0x56f5cc;
+const DARK: u32 = 0x08262a;
+const GOLD: u32 = 0xffbe6a;
+
+const WM_INSTALL_DONE: u32 = WM_APP + 2;
+
+const WINDIVERT_DLL_SHA256: &str =
+    "C1E060EE19444A259B2162F8AF0F3FE8C4428A1C6F694DCE20DE194AC8D7D9A2";
+const WINDIVERT_SYS_SHA256: &str =
+    "8DA085332782708D8767BCACE5327A6EC7283C17CFB85E40B03CD2323A90DDC2";
+
+const PAYLOAD_EXE: &[u8] = include_bytes!("../../../outputs/RobRoute/RobRoute.exe");
+const PAYLOAD_DLL: &[u8] = include_bytes!("../../../outputs/RobRoute/WinDivert.dll");
+const PAYLOAD_SYS: &[u8] = include_bytes!("../../../outputs/RobRoute/WinDivert64.sys");
+const PAYLOAD_README: &[u8] = include_bytes!("../../../outputs/RobRoute/Запуск.txt");
+const PAYLOAD_LIC_WD: &[u8] = include_bytes!("../../../outputs/RobRoute/Licenses/WinDivert.txt");
+const PAYLOAD_LIC_RS: &[u8] =
+    include_bytes!("../../../outputs/RobRoute/Licenses/Rust-libraries.txt");
+
+const UNINST_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RobRoute";
+
+const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_C000_000000000046);
+const IID_ISHELL_LINK_W: GUID = GUID::from_u128(0x000214F9_0000_0000_C000_000000000046);
+const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000010B_0000_0000_C000_000000000046);
+
+#[repr(C)]
+struct ComObject {
+    vtbl: *const *const c_void,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn colorref(rgb: u32) -> u32 {
+    (rgb & 255) << 16 | rgb & 0xff00 | rgb >> 16
+}
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let t = (t.clamp(0., 1.) * 256. + 0.5) as u32;
+    let c = |mask| ((a & mask) * (256 - t) + (b & mask) * t) >> 8 & mask;
+    c(0xff00ff) | c(0xff00)
+}
+
+fn system32_exe(name: &str) -> PathBuf {
+    let root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root).join("System32").join(name)
+}
+
+fn install_dir() -> io::Result<PathBuf> {
+    let base = env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA"))?;
+    Ok(PathBuf::from(base).join("Programs").join("RobRoute"))
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let mut ptr: *mut u16 = null_mut();
+        if SHGetKnownFolderPath(id, 0, null_mut(), &mut ptr) != 0 || ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        CoTaskMemFree(ptr.cast());
+        Some(PathBuf::from(s))
+    }
+}
+
+fn reg_set_str(name: &str, value: &str) {
+    let w = wide(value);
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            wide(UNINST_KEY).as_ptr(),
+            wide(name).as_ptr(),
+            REG_SZ,
+            w.as_ptr().cast(),
+            (w.len() * 2) as u32,
+        );
+    }
+}
+
+/// Native Win32 COM IShellLinkW + IPersistFile shortcut creation (zero PowerShell spawned!).
+unsafe fn create_lnk(lnk: &Path, target: &Path, workdir: &Path, desc: &str) -> bool {
+    let mut sl_raw: *mut c_void = null_mut();
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut sl_raw,
+        )
+    };
+    if hr < 0 || sl_raw.is_null() {
+        return false;
+    }
+    let sl = sl_raw as *mut ComObject;
+    let vtbl = unsafe { (*sl).vtbl };
+
+    type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type SetStrFn = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+    type SetIconFn = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+    type SaveFn = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+
+    let qi: QueryInterfaceFn = unsafe { std::mem::transmute(*vtbl.add(0)) };
+    let release: ReleaseFn = unsafe { std::mem::transmute(*vtbl.add(2)) };
+    let set_desc: SetStrFn = unsafe { std::mem::transmute(*vtbl.add(7)) };
+    let set_workdir: SetStrFn = unsafe { std::mem::transmute(*vtbl.add(9)) };
+    let set_icon: SetIconFn = unsafe { std::mem::transmute(*vtbl.add(17)) };
+    let set_path: SetStrFn = unsafe { std::mem::transmute(*vtbl.add(20)) };
+
+    let w_target = wide(&target.to_string_lossy());
+    let w_work = wide(&workdir.to_string_lossy());
+    let w_desc = wide(desc);
+    let w_lnk = wide(&lnk.to_string_lossy());
+
+    let mut ok = false;
+    unsafe {
+        if set_path(sl_raw, w_target.as_ptr()) >= 0 {
+            let _ = set_workdir(sl_raw, w_work.as_ptr());
+            let _ = set_desc(sl_raw, w_desc.as_ptr());
+            let _ = set_icon(sl_raw, w_target.as_ptr(), 0);
+            let mut pf_raw: *mut c_void = null_mut();
+            if qi(sl_raw, &IID_IPERSIST_FILE, &mut pf_raw) >= 0 && !pf_raw.is_null() {
+                let pf = pf_raw as *mut ComObject;
+                let pf_vtbl = (*pf).vtbl;
+                let pf_release: ReleaseFn = std::mem::transmute(*pf_vtbl.add(2));
+                let pf_save: SaveFn = std::mem::transmute(*pf_vtbl.add(6));
+                ok = pf_save(pf_raw, w_lnk.as_ptr(), 1) >= 0;
+                pf_release(pf_raw);
+            }
+        }
+        release(sl_raw);
+    }
+    ok
+}
+
+fn create_shortcuts(exe: &Path, dir: &Path) {
+    unsafe {
+        let init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        for folder in [
+            known_folder(&FOLDERID_Desktop),
+            known_folder(&FOLDERID_Programs),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = create_lnk(&folder.join("RobRoute.lnk"), exe, dir, "RobRoute");
+        }
+        if init >= 0 {
+            CoUninitialize();
+        }
+    }
+}
+
+fn remove_shortcuts() {
+    for folder in [
+        known_folder(&FOLDERID_Desktop),
+        known_folder(&FOLDERID_Programs),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = fs::remove_file(folder.join("RobRoute.lnk"));
+    }
+}
+
+/// Ask any running RobRoute window to close gracefully (stopping WinDivert cleanly) before fallback.
+fn stop_running_robroute() {
+    unsafe {
+        let class = wide("RobRoute.Session");
+        let wm_quit = RegisterWindowMessageW(wide("RobRoute.Quit").as_ptr());
+        let hwnd = FindWindowW(class.as_ptr(), null());
+        if !hwnd.is_null() && wm_quit != 0 {
+            PostMessageW(hwnd, wm_quit, 0, 0);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if FindWindowW(class.as_ptr(), null()).is_null() {
+                    thread::sleep(Duration::from_millis(150));
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let _ = Command::new(system32_exe("taskkill.exe"))
+        .args(["/IM", "RobRoute.exe", "/T", "/F"])
+        .creation_flags(0x0800_0000)
+        .status();
+}
+
+fn verify_sha256(path: &Path, expected: &str) -> io::Result<()> {
+    let bytes = fs::read(path)?;
+    let got = format!("{:X}", Sha256::digest(&bytes));
+    if got != expected {
+        return Err(io::Error::other(format!(
+            "Проверка целостности {} не прошла",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )));
+    }
+    Ok(())
+}
+
+fn do_install(target_dir: &Path, register_shell: bool) -> io::Result<PathBuf> {
+    let lic_dir = target_dir.join("Licenses");
+    fs::create_dir_all(&lic_dir)?;
+
+    if register_shell {
+        stop_running_robroute();
+    }
+
+    let exe_path = target_dir.join("RobRoute.exe");
+    let dll_path = target_dir.join("WinDivert.dll");
+    let sys_path = target_dir.join("WinDivert64.sys");
+    let write_safe = |path: &Path, data: &[u8]| -> io::Result<()> {
+        if fs::write(path, data).is_err() {
+            let old = path.with_extension("old");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(path, &old);
+            fs::write(path, data)?;
+        }
+        Ok(())
+    };
+    write_safe(&exe_path, PAYLOAD_EXE)?;
+    write_safe(&dll_path, PAYLOAD_DLL)?;
+    write_safe(&sys_path, PAYLOAD_SYS)?;
+    verify_sha256(&dll_path, WINDIVERT_DLL_SHA256)?;
+    verify_sha256(&sys_path, WINDIVERT_SYS_SHA256)?;
+
+    let _ = fs::write(target_dir.join("Запуск.txt"), PAYLOAD_README);
+    let _ = fs::write(lic_dir.join("WinDivert.txt"), PAYLOAD_LIC_WD);
+    let _ = fs::write(lic_dir.join("Rust-libraries.txt"), PAYLOAD_LIC_RS);
+
+    // Copy setup itself as Uninstall.exe for Windows Apps & Features.
+    let uninst = target_dir.join("Uninstall.exe");
+    if let Ok(me) = env::current_exe()
+        && !me.as_os_str().eq_ignore_ascii_case(uninst.as_os_str())
+    {
+        let _ = fs::copy(&me, &uninst);
+    }
+
+    if register_shell {
+        reg_set_str("DisplayName", "RobRoute");
+        reg_set_str("DisplayVersion", env!("CARGO_PKG_VERSION"));
+        reg_set_str("Publisher", "RobRoute");
+        reg_set_str("InstallLocation", &target_dir.to_string_lossy());
+        reg_set_str("DisplayIcon", &exe_path.to_string_lossy());
+        reg_set_str(
+            "UninstallString",
+            &format!("\"{}\" --uninstall", uninst.display()),
+        );
+        create_shortcuts(&exe_path, target_dir);
+    }
+    Ok(exe_path)
+}
+
+fn do_uninstall() {
+    let msg = wide(
+        "Удалить RobRoute с этого компьютера?\n\nКлюч активации в профиле можно будет восстановить на этом же ПК.",
+    );
+    let title = wide("Удаление RobRoute");
+    let ans = unsafe {
+        MessageBoxW(
+            null_mut(),
+            msg.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    if ans != IDYES {
+        return;
+    }
+    stop_running_robroute();
+    remove_shortcuts();
+    unsafe {
+        RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINST_KEY).as_ptr());
+    }
+    if let Ok(dir) = install_dir() {
+        let cmd = format!(
+            "ping 127.0.0.1 -n 4 > nul & rmdir /S /Q \"{}\"",
+            dir.display()
+        );
+        let _ = Command::new(system32_exe("cmd.exe"))
+            .args(["/C", &cmd])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Ready,
+    Installing,
+    Done,
+    Failed,
+}
+
+static INSTALL_RES: Mutex<Option<io::Result<PathBuf>>> = Mutex::new(None);
+
+struct Ui {
+    stage: Stage,
+    status: String,
+    installed_exe: Option<PathBuf>,
+    hot_btn: bool,
+    hot_close: bool,
+    dc: HDC,
+    dib: HBITMAP,
+    orig: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+    s: f32,
+    logo: HICON,
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.orig);
+            DeleteObject(self.dib);
+            DeleteDC(self.dc);
+            if !self.logo.is_null() {
+                DestroyIcon(self.logo);
+            }
+        }
+    }
+}
+
+impl Ui {
+    fn new(dpi: u32) -> io::Result<Self> {
+        let s = (dpi as f32 / 96.).clamp(1., 2.5);
+        let px = |n: i32| (n as f32 * s).round() as i32;
+        let (w, h) = (px(WIDTH), px(HEIGHT));
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut raw = null_mut();
+            let dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut raw, null_mut(), 0);
+            let orig = SelectObject(dc, dib);
+            SetBkMode(dc, TRANSPARENT as _);
+            let logo = LoadImageW(
+                GetModuleHandleW(null()),
+                1usize as _,
+                IMAGE_ICON,
+                px(64),
+                px(64),
+                0,
+            );
+            Ok(Self {
+                stage: Stage::Ready,
+                status: format!(
+                    "Папка: {}",
+                    install_dir()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+                installed_exe: None,
+                hot_btn: false,
+                hot_close: false,
+                dc,
+                dib,
+                orig,
+                bits: raw.cast(),
+                w,
+                h,
+                s,
+                logo,
+            })
+        }
+    }
+    fn px(&self, n: i32) -> i32 {
+        (n as f32 * self.s).round() as i32
+    }
+    fn logical(&self, n: i32) -> i32 {
+        (n as f32 / self.s).floor() as i32
+    }
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) {
+        let s = self.s;
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) };
+        let lo = |v: f32| ((v * s) as i32 - 1).max(0);
+        let hi = |v: f32| (v * s) as i32 + 2;
+        let left = lo(x);
+        let right = hi(x + w).min(self.w);
+        for py in lo(y)..hi(y + h).min(self.h) {
+            let v = (py as f32 + 0.5) / s;
+            let row = (py * self.w + left) as usize;
+            for dx in 0..(right - left) as usize {
+                let u = (left as f32 + dx as f32 + 0.5) / s;
+                let rx = (u - x - w / 2.).abs() - w / 2. + r;
+                let ry = (v - y - h / 2.).abs() - h / 2. + r;
+                let d = if rx > 0. && ry > 0. {
+                    (rx * rx + ry * ry).sqrt()
+                } else {
+                    rx.max(ry)
+                };
+                px[row + dx] = mix(px[row + dx], c, (r - d) * s + 0.5);
+            }
+        }
+    }
+    fn line(&mut self, a: (f32, f32), b: (f32, f32), size: f32, c: u32) {
+        let s = self.s;
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) };
+        let r = size / 2.;
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let inv_len2 = 1.0 / (dx * dx + dy * dy).max(1e-6);
+        let lo = |v: f32| ((v * s) as i32 - 1).max(0);
+        let hi = |v: f32| (v * s) as i32 + 2;
+        let left = lo(a.0.min(b.0) - r);
+        let right = hi(a.0.max(b.0) + r).min(self.w);
+        for py in lo(a.1.min(b.1) - r)..hi(a.1.max(b.1) + r).min(self.h) {
+            let v = (py as f32 + 0.5) / s;
+            let row = (py * self.w + left) as usize;
+            for i in 0..(right - left) as usize {
+                let u = (left as f32 + i as f32 + 0.5) / s;
+                let t = (((u - a.0) * dx + (v - a.1) * dy) * inv_len2).clamp(0., 1.);
+                let (qx, qy) = (u - a.0 - dx * t, v - a.1 - dy * t);
+                px[row + i] = mix(px[row + i], c, (r - (qx * qx + qy * qy).sqrt()) * s + 0.5);
+            }
+        }
+    }
+    fn text(&self, label: &str, area: (i32, i32, i32, i32), size: i32, weight: i32, rgb: u32) {
+        let (x, y, w, h) = area;
+        let label = wide(label);
+        unsafe {
+            let font = CreateFontW(
+                -self.px(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            let old = SelectObject(self.dc, font);
+            SetTextColor(self.dc, colorref(rgb));
+            let mut rect = RECT {
+                left: self.px(x),
+                top: self.px(y),
+                right: self.px(x + w),
+                bottom: self.px(y + h),
+            };
+            DrawTextW(
+                self.dc,
+                label.as_ptr(),
+                -1,
+                &mut rect,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SelectObject(self.dc, old);
+            DeleteObject(font);
+        }
+    }
+    fn draw(&mut self, dc: HDC) {
+        unsafe {
+            GdiFlush();
+        }
+        let s = self.s;
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) };
+        for py in 0..self.h {
+            let v = (py as f32 + 0.5) / s;
+            let dy = (v - 140.) / 260.;
+            for px_x in 0..self.w {
+                let u = (px_x as f32 + 0.5) / s;
+                let dx = (u - 195.) / 260.;
+                px[(py * self.w + px_x) as usize] = mix(0x0c101a, 0x13202e, 1. - dx * dx - dy * dy);
+            }
+        }
+        if self.hot_close {
+            self.rect(347., 14., 34., 34., 10., 0xba3c56);
+        }
+        self.line((358.5, 25.5), (369.5, 36.5), 1.45, TEXT);
+        self.line((358.5, 36.5), (369.5, 25.5), 1.45, TEXT);
+        let btn_col = if self.stage == Stage::Installing {
+            0x2b5e57
+        } else if self.hot_btn {
+            0x7dffdd
+        } else {
+            MINT
+        };
+        self.rect(40., 224., 310., 54., 15., btn_col);
+
+        if !self.logo.is_null() {
+            unsafe {
+                DrawIconEx(
+                    self.dc,
+                    self.px(163),
+                    self.px(52),
+                    self.logo,
+                    self.px(64),
+                    self.px(64),
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                );
+            }
+        }
+        self.text(
+            &format!("RobRoute {}", env!("CARGO_PKG_VERSION")),
+            (24, 128, 342, 34),
+            22,
+            600,
+            TEXT,
+        );
+        let sub = match self.stage {
+            Stage::Ready => "Игровой маршрут для Windows 11 · 1 клик",
+            Stage::Installing => "Распаковываем и проверяем файлы…",
+            Stage::Done => "Готово! Ярлык создан на рабочем столе",
+            Stage::Failed => "Ошибка установки",
+        };
+        self.text(
+            sub,
+            (24, 166, 342, 24),
+            14,
+            400,
+            match self.stage {
+                Stage::Done | Stage::Installing => MINT,
+                Stage::Failed => GOLD,
+                Stage::Ready => MUTE,
+            },
+        );
+        let btn_txt = match self.stage {
+            Stage::Ready => "Установить RobRoute",
+            Stage::Installing => "Устанавливаем…",
+            Stage::Done => "Запустить RobRoute",
+            Stage::Failed => "Повторить",
+        };
+        self.text(btn_txt, (40, 224, 310, 54), 16, 600, DARK);
+        self.text(&self.status, (20, 296, 350, 24), 12, 400, MUTE);
+        self.text(
+            "Удалить можно через «Установленные приложения»",
+            (20, 326, 350, 20),
+            11,
+            400,
+            0x627387,
+        );
+        unsafe {
+            BitBlt(dc, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
+        }
+    }
+}
+
+thread_local! {
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                UI.with_borrow_mut(|u| {
+                    if let Some(u) = u.as_mut() {
+                        u.draw(dc);
+                    }
+                });
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_MOUSEMOVE => {
+                let (lx, ly, busy) = UI.with_borrow(|u| {
+                    let u = u.as_ref().unwrap();
+                    (
+                        u.logical(l as i16 as i32),
+                        u.logical((l >> 16) as i16 as i32),
+                        u.stage == Stage::Installing,
+                    )
+                });
+                let hb = !busy && (40..=350).contains(&lx) && (224..=278).contains(&ly);
+                let hc = (344..=384).contains(&lx) && (10..=51).contains(&ly);
+                let changed = UI.with_borrow_mut(|u| {
+                    let u = u.as_mut().unwrap();
+                    let c = u.hot_btn != hb || u.hot_close != hc;
+                    u.hot_btn = hb;
+                    u.hot_close = hc;
+                    c
+                });
+                if changed {
+                    if hb || hc {
+                        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        });
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                SetCursor(LoadCursorW(
+                    null_mut(),
+                    if hb || hc { IDC_HAND } else { IDC_ARROW },
+                ));
+                0
+            }
+            0x02a3 => {
+                let changed = UI.with_borrow_mut(|u| {
+                    let u = u.as_mut().unwrap();
+                    let c = u.hot_btn || u.hot_close;
+                    u.hot_btn = false;
+                    u.hot_close = false;
+                    c
+                });
+                if changed {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_INSTALL_DONE => {
+                if let Some(res) = INSTALL_RES.lock().unwrap().take() {
+                    UI.with_borrow_mut(|u| {
+                        let u = u.as_mut().unwrap();
+                        match res {
+                            Ok(exe) => {
+                                u.stage = Stage::Done;
+                                u.status = format!("Установлено: {}", exe.parent().unwrap().display());
+                                u.installed_exe = Some(exe);
+                            }
+                            Err(e) => {
+                                u.stage = Stage::Failed;
+                                u.status = format!("Ошибка: {e}");
+                            }
+                        }
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let (lx, ly) = UI.with_borrow(|u| {
+                    let u = u.as_ref().unwrap();
+                    (
+                        u.logical(l as i16 as i32),
+                        u.logical((l >> 16) as i16 as i32),
+                    )
+                });
+                if (344..=384).contains(&lx) && (10..=51).contains(&ly) {
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                if (40..=350).contains(&lx) && (224..=278).contains(&ly) {
+                    let (launch, start_bg) = UI.with_borrow_mut(|u| {
+                        let u = u.as_mut().unwrap();
+                        if u.stage == Stage::Done {
+                            return (u.installed_exe.clone(), false);
+                        }
+                        if u.stage == Stage::Installing {
+                            return (None, false);
+                        }
+                        u.stage = Stage::Installing;
+                        u.status = "Копируем файлы и проверяем SHA-256…".into();
+                        u.hot_btn = false;
+                        (None, true)
+                    });
+                    if let Some(exe) = launch {
+                        let _ = Command::new(exe).spawn();
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    if start_bg {
+                        InvalidateRect(hwnd, null(), 0);
+                        let hwnd_val = hwnd as usize;
+                        thread::spawn(move || {
+                            let res = install_dir().and_then(|d| do_install(&d, true));
+                            *INSTALL_RES.lock().unwrap() = Some(res);
+                            PostMessageW(hwnd_val as HWND, WM_INSTALL_DONE, 0, 0);
+                        });
+                    }
+                    return 0;
+                }
+                if ly < 60 {
+                    return DefWindowProcW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        HTCAPTION as _,
+                        GetMessagePos() as _,
+                    );
+                }
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let arg = env::args().nth(1).unwrap_or_default();
+    if arg == "--uninstall" {
+        do_uninstall();
+        return ExitCode::SUCCESS;
+    }
+    if arg == "--silent" {
+        let custom = env::args().nth(2).map(PathBuf::from);
+        let register = custom.is_none();
+        let dir = custom.unwrap_or_else(|| install_dir().unwrap());
+        return match do_install(&dir, register) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        let ui = match Ui::new(GetDpiForSystem()) {
+            Ok(u) => u,
+            Err(_) => return ExitCode::FAILURE,
+        };
+        let (w, h) = (ui.w, ui.h);
+        UI.set(Some(ui));
+        let class = wide("RobRoute.Setup");
+        let inst = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            lpszClassName: class.as_ptr(),
+            hInstance: inst,
+            hIcon: LoadIconW(inst, 1usize as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class.as_ptr(),
+            wide("Установка RobRoute").as_ptr(),
+            WS_POPUP | WS_SYSMENU,
+            (GetSystemMetrics(SM_CXSCREEN) - w) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - h) / 2,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        for (attr, val) in [(33, 2u32), (20, 1), (34, 0x443329)] {
+            DwmSetWindowAttribute(hwnd, attr, (&val as *const u32).cast(), 4);
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        UI.set(None);
+    }
+    ExitCode::SUCCESS
+}
