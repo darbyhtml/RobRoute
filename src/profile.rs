@@ -266,7 +266,9 @@ pub fn https_request_headers(
         if req.0.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let sec_flags: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+        let sec_flags: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA
+            | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+            | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
         if WinHttpSetOption(
             req.0,
             WINHTTP_OPTION_SECURITY_FLAGS,

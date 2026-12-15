@@ -101,7 +101,7 @@ pub fn owner(f: Flow, buf: &mut Vec<u32>) -> Option<u32> {
     if f.proto == 6 && a.is_some() {
         return a;
     }
-    let b = lookup(f, buf, true)?;
+    let b = lookup(f, buf, true).unwrap_or(None);
     unique(a.into_iter().chain(b))
 }
 fn lookup(f: Flow, buf: &mut Vec<u32>, v6: bool) -> Option<Option<u32>> {

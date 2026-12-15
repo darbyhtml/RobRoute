@@ -39,7 +39,9 @@ fn avoid_double_route() {
     assert!(check::known_vpn_ip(servers::default_ip()));
     assert!(!check::known_vpn_ip("192.0.2.1".parse().unwrap()));
     assert!(check::is_vpn_interface(131, "Adapter"));
-    assert!(check::is_vpn_interface(23, "WAN Miniport"));
+    assert!(check::is_vpn_interface(23, "WAN Miniport (L2TP)"));
+    assert!(!check::is_vpn_interface(23, "Ростелеком"));
+    assert!(!check::is_vpn_interface(23, "Высокоскоростное подключение"));
     assert!(check::is_vpn_interface(53, "AmneziaWG Tunnel"));
     assert!(check::is_vpn_interface(6, "TAP-Windows Adapter V9"));
     assert!(check::is_vpn_interface(53, "Wintun Userspace Tunnel"));

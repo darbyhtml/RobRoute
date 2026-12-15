@@ -311,15 +311,19 @@ def verify_admin_auth(method: str, path: str, headers, body: bytes, client_ip: s
     if not hmac.compare_digest(expected, sig):
         record_bucket(ADMIN_FAILS, client_ip, 600.0)
         return False
+    replayed = False
     with MEM_LOCK:
         # Evict old nonces and reject replays atomically.
         if len(USED_NONCES) > 1024:
             for k in [k for k, exp in USED_NONCES.items() if exp < now]:
                 USED_NONCES.pop(k, None)
         if nonce in USED_NONCES and USED_NONCES[nonce] >= now:
-            record_bucket(ADMIN_FAILS, client_ip, 600.0)
-            return False
-        USED_NONCES[nonce] = now + 130.0
+            replayed = True
+        else:
+            USED_NONCES[nonce] = now + 130.0
+    if replayed:
+        record_bucket(ADMIN_FAILS, client_ip, 600.0)
+        return False
     return True
 
 
@@ -539,6 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = self.read_json_body(4096)
         if not parsed:
+            record_bucket(FAILS, client_ip, 300.0)
             self.send_json(400, {"ok": False, "error": "Неверный запрос"})
             return
         raw_body, data = parsed

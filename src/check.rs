@@ -8,8 +8,8 @@ use std::{
 };
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetBestInterface, GetIfEntry, ICMP_ECHO_REPLY, IF_TYPE_PPP, IF_TYPE_TUNNEL, IcmpCloseHandle,
-    IcmpCreateFile, IcmpSendEcho, MIB_IFROW,
+    GetBestInterface, GetIfEntry2, ICMP_ECHO_REPLY, IF_TYPE_PPP, IF_TYPE_TUNNEL, IcmpCloseHandle,
+    IcmpCreateFile, IcmpSendEcho, MIB_IF_ROW2,
 };
 use windows_sys::Win32::Networking::WinHttp::*;
 pub fn exit_ip() -> Ipv4Addr {
@@ -107,17 +107,11 @@ pub fn known_vpn_ip(ip: Ipv4Addr) -> bool {
     ip == crate::servers::default_ip()
 }
 pub fn is_vpn_interface(if_type: u32, descr: &str) -> bool {
-    let lower = descr.to_ascii_lowercase();
-    if if_type == IF_TYPE_PPP {
-        // Do NOT flag home broadband PPPoE adapters (very common on Russian ISPs) as foreign VPN!
-        return !(lower.contains("pppoe")
-            || lower.contains("broadband")
-            || lower.contains("высокоскорост"));
-    }
+    let lower = descr.to_lowercase();
     if if_type == IF_TYPE_TUNNEL {
         return true;
     }
-    [
+    let has_vpn_kw = [
         "wireguard",
         "wintun",
         "amnezia",
@@ -137,7 +131,13 @@ pub fn is_vpn_interface(if_type: u32, descr: &str) -> bool {
         "vpn",
     ]
     .iter()
-    .any(|kw| lower.contains(kw))
+    .any(|kw| lower.contains(kw));
+    if if_type == IF_TYPE_PPP {
+        // Russian home broadband PPPoE uses IF_TYPE_PPP with custom names (e.g. "Ростелеком").
+        // Only flag IF_TYPE_PPP when it clearly identifies a VPN protocol/miniport.
+        return has_vpn_kw;
+    }
+    has_vpn_kw
 }
 pub fn local_vpn_route() -> bool {
     local_vpn_route_for(exit_ip())
@@ -149,18 +149,18 @@ pub fn local_vpn_route_for(dest_ip: Ipv4Addr) -> bool {
         if GetBestInterface(dest, &mut index) != 0 {
             return false;
         }
-        let mut row = MIB_IFROW {
-            dwIndex: index,
-            ..Default::default()
-        };
-        if GetIfEntry(&mut row) != 0 {
+        let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+        row.InterfaceIndex = index;
+        if GetIfEntry2(&mut row) != 0 {
             return false;
         }
-        let len = (row.dwDescrLen as usize).min(row.bDescr.len());
-        let raw = &row.bDescr[..len];
-        let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
-        let descr = String::from_utf8_lossy(trimmed);
-        is_vpn_interface(row.dwType, &descr)
+        let end = row
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(row.Description.len());
+        let descr = String::from_utf16_lossy(&row.Description[..end]);
+        is_vpn_interface(row.Type, &descr)
     }
 }
 pub fn direct_ping(dst: [u8; 4]) -> Option<u64> {

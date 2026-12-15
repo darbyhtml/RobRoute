@@ -993,13 +993,13 @@ enum Ready {
     },
 }
 
-fn has_foreign_vpn(list: &[servers::Server], target_ip: Ipv4Addr) -> bool {
+fn has_foreign_vpn(list: &[servers::Server], target_ip: Ipv4Addr, has_cloak: bool) -> bool {
     if check::local_vpn_route_for(target_ip) {
         return true;
     }
     match check::public_ip() {
         Ok(ip) => check::known_vpn_ip(ip) || list.iter().any(|s| s.ip == ip),
-        Err(_) => true,
+        Err(_) => !has_cloak,
     }
 }
 
@@ -1409,7 +1409,7 @@ impl App {
         });
     }
     fn start(&mut self) {
-        if self.v.page == Page::Activate {
+        if self.v.page == Page::Activate || self.v.update_busy {
             return;
         }
         if !self.v.can_select()
@@ -1577,6 +1577,9 @@ impl App {
     fn toggle_power(&mut self) -> Action {
         if self.v.page == Page::Activate {
             return Action::Show;
+        }
+        if self.v.update_busy {
+            return Action::None;
         }
         match self.v.mode {
             Mode::Running => {
@@ -2226,9 +2229,9 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 self.vpn_probe_rx = Some(rx);
                 let list = self.v.servers.clone();
-                let target_ip = self.v.chosen_server().ip;
+                let chosen = self.v.chosen_server().clone();
                 thread::spawn(move || {
-                    let _ = tx.send(has_foreign_vpn(&list, target_ip));
+                    let _ = tx.send(has_foreign_vpn(&list, chosen.ip, chosen.cloak_psk.is_some()));
                     wake_ui();
                 });
             }
@@ -2258,6 +2261,9 @@ impl App {
                     self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
                 } else if was_stop {
                     self.v.idle();
+                    if self.v.update_busy {
+                        self.v.status = "Обновление…".into();
+                    }
                 } else {
                     self.v.fail("Сетевой фильтр остановлен");
                     self.push_toast("RobRoute", "Сетевой фильтр остановлен", true);
