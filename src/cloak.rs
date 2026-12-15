@@ -82,11 +82,16 @@ impl DedupWindow {
             return true;
         }
         let diff = seq.wrapping_sub(self.max_seq) as i32;
-        if diff > 65536 || diff <= -1024 {
+        if diff > 65536 || diff < -65536 {
             self.max_seq = seq;
             self.bits = [0; 16];
             self.set_bit(seq);
             return true;
+        }
+        if diff <= -1024 {
+            // Stale packet outside the 1024-packet window: drop without resetting max_seq backwards.
+            self.dups = self.dups.saturating_add(1);
+            return false;
         }
         if diff > 0 {
             if diff >= 1024 {
@@ -321,15 +326,16 @@ impl Cloak {
         for i in 0..first {
             buf[17 + i] ^= b0[i];
         }
-        if enc_len > 64 {
-            chacha8_xor_from(&self.enc_key, &nonce, 1, &mut buf[17 + 64..17 + enc_len]);
-        }
+        // Validate WG header (bytes 23..27 are inside block 0) & deduplicate BEFORE decrypting blocks 1..N!
         if !valid_wg(&buf[HDR..HDR + wg_len]) {
             return None;
         }
         let seq = u32::from_be_bytes([buf[19], buf[20], buf[21], buf[22]]);
         if !dedup.accept(seq) {
             return None;
+        }
+        if enc_len > 64 {
+            chacha8_xor_from(&self.enc_key, &nonce, 1, &mut buf[17 + 64..17 + enc_len]);
         }
         Some(&buf[HDR..HDR + wg_len])
     }
@@ -387,6 +393,27 @@ fn cloak_v4_mac_auth_dedup_and_recovery() {
     let mut wbig = vec![0u8; 2048];
     let wrapped_big = cloak.wrap_v4(&big_wg, 103, false, &mut wbig).unwrap();
     assert!(wrapped_big.len() <= 1392, "outer payload too large: {}", wrapped_big.len());
+
+    // Stale packet >1024 behind must be dropped WITHOUT resetting max_seq backwards.
+    let mut dw = DedupWindow::default();
+    assert!(dw.accept(5000));
+    assert!(!dw.accept(3000)); // diff = -2000 -> drop!
+    assert!(!dw.accept(5000)); // 5000 still tracked as seen!
+    assert!(dw.accept(5001));
+
+    // Large 1200B game snapshot: duplicate rejected via block-0 fast path without corruption.
+    let mut big_snap = vec![0u8; 1200];
+    big_snap[0] = 4;
+    for (i, b) in big_snap[4..].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(19).wrapping_add(7);
+    }
+    let mut wb1 = vec![0u8; 2048];
+    let mut wb2 = vec![0u8; 2048];
+    let mut s1 = cloak.wrap_v4(&big_snap, 200, true, &mut wb1).unwrap().to_vec();
+    let mut s2 = cloak.wrap_v4(&big_snap, 200, true, &mut wb2).unwrap().to_vec();
+    assert!(s1.len() <= 1392);
+    assert_eq!(cloak.unwrap_v4(&mut s1, &mut dedup).unwrap(), big_snap.as_slice());
+    assert!(cloak.unwrap_v4(&mut s2, &mut dedup).is_none());
 
     // Wrong PSK rejected cleanly.
     let other = Cloak::from_psk([0x99u8; 32]);

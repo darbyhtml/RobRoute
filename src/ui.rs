@@ -2576,15 +2576,18 @@ fn handle(hwnd: HWND, action: Action) {
                 restore_window(hwnd);
             }
             Action::Hide => {
-                app(|a| {
+                let is_idle = app(|a| {
                     a.v.hot = Item::None;
                     a.v.down = Item::None;
                     a.canvas.trim_cache();
+                    a.v.mode == Mode::Idle
                 });
                 KillTimer(hwnd, TIMER_ANIM);
                 ANIM_RUNNING.store(false, Relaxed);
                 ShowWindow(hwnd, SW_HIDE);
-                K32EmptyWorkingSet(GetCurrentProcess());
+                if is_idle {
+                    K32EmptyWorkingSet(GetCurrentProcess());
+                }
             }
             Action::Minimize => {
                 KillTimer(hwnd, TIMER_ANIM);

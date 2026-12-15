@@ -132,9 +132,9 @@ impl Driver {
             if h == INVALID_HANDLE_VALUE || h.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            // Larger kernel queue prevents packet drops during CPU spikes / game stutters.
+            // Large queue capacity absorbs CPU micro-bursts, while 300ms max age prevents stale bufferbloat.
             let _ = set_param(h, 0, 16384); // WINDIVERT_PARAM_QUEUE_LENGTH
-            let _ = set_param(h, 1, 4000); // WINDIVERT_PARAM_QUEUE_TIME (4s)
+            let _ = set_param(h, 1, 300); // WINDIVERT_PARAM_QUEUE_TIME (300ms)
             let _ = set_param(h, 2, 16_777_216); // WINDIVERT_PARAM_QUEUE_SIZE (16MB)
             Ok(Some(Arc::new(Self {
                 _module: module,

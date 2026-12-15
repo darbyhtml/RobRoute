@@ -350,10 +350,11 @@ impl Route {
         let mut enc = vec![0; 66000];
         let mut cache: HashMap<Flow, (MatchKind, Instant)> = HashMap::new();
         // UDP ownership depends on local (ip, port), not remote peer; caching per socket cuts GetExtendedUdpTable calls.
-        let mut udp_sockets: HashMap<([u8; 4], u16), (MatchKind, Instant)> = HashMap::new();
+        // Tuple: (kind, refreshable_on_hit, expires). Negative pid==0 entries use refreshable=false with a short 2s TTL.
+        let mut udp_sockets: HashMap<([u8; 4], u16), (MatchKind, bool, Instant)> = HashMap::new();
         let mut pids: HashMap<u32, (MatchKind, Instant)> = HashMap::new();
         let mut known_out: HashMap<Flow, OutFlow> = HashMap::new();
-        let mut table = Vec::new();
+        let mut tables = owners::OwnerTables::default();
         let mut sweep = Instant::now();
         let discord_dirs = owners::discord_dirs();
         let mut game_path = self.target_path.lock().unwrap().clone();
@@ -409,7 +410,7 @@ impl Route {
             let now = Instant::now();
             if now.saturating_duration_since(sweep).as_secs() >= 10 {
                 cache.retain(|_, (_, t)| *t > now);
-                udp_sockets.retain(|_, (_, t)| *t > now);
+                udp_sockets.retain(|_, (_, _, t)| *t > now);
                 pids.retain(|_, (_, t)| *t > now);
                 known_out.retain(|_, v| v.expires > now);
                 self.inbound.lock().unwrap().retain(|_, v| v.expires > now);
@@ -423,12 +424,11 @@ impl Route {
             };
             let syn = f.proto == 6 && tcp_flags & 2 != 0;
             let kind = if f.proto == 17
-                && let Some(&mut (matched, ref mut till)) = udp_sockets.get_mut(&(f.local, f.port))
+                && let Some(&mut (matched, refreshable, ref mut till)) =
+                    udp_sockets.get_mut(&(f.local, f.port))
                 && *till > now
             {
-                if matched != MatchKind::None
-                    && till.saturating_duration_since(now) < Duration::from_secs(5)
-                {
+                if refreshable && till.saturating_duration_since(now) < Duration::from_secs(5) {
                     *till = now + Duration::from_secs(15);
                 }
                 matched
@@ -444,17 +444,20 @@ impl Route {
                     .filter(|v| v.orig_local == f.local && v.expires > now)
                     .map_or(MatchKind::None, |v| v.kind);
                 if cache.len() > 8192 {
-                    cache.clear();
+                    cache.retain(|_, (_, t)| *t > now);
+                    if cache.len() > 8192 {
+                        cache.clear();
+                    }
                 }
                 let ttl = if matched != MatchKind::None {
-                    Duration::from_secs(10)
+                    Duration::from_secs(15)
                 } else {
-                    Duration::from_secs(4)
+                    Duration::from_secs(10)
                 };
                 cache.insert(f, (matched, now + ttl));
                 matched
             } else {
-                let pid = owners::owner(f, &mut table).unwrap_or(0);
+                let pid = tables.owner(f, now).unwrap_or(0);
                 let active_dirs: &[String] = if discord_on { &discord_dirs } else { &[] };
                 let matched = if pid == 0 {
                     MatchKind::None
@@ -465,12 +468,15 @@ impl Route {
                 } else {
                     let m = owners::classify(pid, game_path.as_deref(), active_dirs);
                     if pids.len() > 1024 {
-                        pids.clear();
+                        pids.retain(|_, (_, t)| *t > now);
+                        if pids.len() > 1024 {
+                            pids.clear();
+                        }
                     }
                     let pid_ttl = if m != MatchKind::None {
-                        Duration::from_secs(10)
+                        Duration::from_secs(15)
                     } else {
-                        Duration::from_secs(3)
+                        Duration::from_secs(20)
                     };
                     pids.insert(pid, (m, now + pid_ttl));
                     m
@@ -478,28 +484,32 @@ impl Route {
                 if matched == MatchKind::Game {
                     self.pid.store(pid as u64, Relaxed);
                 }
-                if pid != 0 {
-                    if f.proto == 17 {
+                if f.proto == 17 {
+                    if udp_sockets.len() > 4096 {
+                        udp_sockets.retain(|_, (_, _, t)| *t > now);
                         if udp_sockets.len() > 4096 {
                             udp_sockets.clear();
                         }
-                        let udp_ttl = if matched != MatchKind::None {
-                            Duration::from_secs(15)
-                        } else {
-                            Duration::from_secs(4)
-                        };
-                        udp_sockets.insert((f.local, f.port), (matched, now + udp_ttl));
+                    }
+                    if pid != 0 {
+                        udp_sockets.insert((f.local, f.port), (matched, true, now + Duration::from_secs(15)));
                     } else {
+                        // Negative-cache unattributed UDP ports (shared/closed/System) for 2s so they never storm GetExtendedUdpTable.
+                        udp_sockets.insert((f.local, f.port), (MatchKind::None, false, now + Duration::from_secs(2)));
+                    }
+                } else if pid != 0 {
+                    if cache.len() > 8192 {
+                        cache.retain(|_, (_, t)| *t > now);
                         if cache.len() > 8192 {
                             cache.clear();
                         }
-                        let tcp_ttl = if matched != MatchKind::None {
-                            Duration::from_secs(10)
-                        } else {
-                            Duration::from_secs(4)
-                        };
-                        cache.insert(f, (matched, now + tcp_ttl));
                     }
+                    let tcp_ttl = if matched != MatchKind::None {
+                        Duration::from_secs(15)
+                    } else {
+                        Duration::from_secs(10)
+                    };
+                    cache.insert(f, (matched, now + tcp_ttl));
                 }
                 if matched == MatchKind::None
                     && (pid != 0 || syn)

@@ -30,14 +30,12 @@ use windows_sys::Win32::{
     },
 };
 
-const DUP_MAX_WG: usize = 512;
+const DUP_MAX_WG: usize = 1360;
 const DUP_DELAY: Duration = Duration::from_millis(8);
 const UDP_SOCK_BUF: i32 = 2 * 1024 * 1024;
 const SOL_SOCKET: i32 = 0xffff;
 const SO_SNDBUF: i32 = 0x1001;
 const SO_RCVBUF: i32 = 0x1002;
-const IPPROTO_IP: i32 = 0;
-const IP_TOS: i32 = 3;
 const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
 
 #[link(name = "ws2_32")]
@@ -58,18 +56,17 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Enlarges Windows UDP socket buffers (default 64 KB -> 2 MB), sets DSCP EF, and disables
+/// Enlarges Windows UDP socket buffers (default 64 KB -> 2 MB) and disables
 /// SIO_UDP_CONNRESET so ICMP Port Unreachable bursts never stall or poison recv().
+/// Leaves WAN DSCP at CS0 (0) to avoid ISP EF policer drops and Wi-Fi WMM AC_VO jitter.
 fn tune_udp_socket(sock: &UdpSocket) {
     let raw = sock.as_raw_socket() as usize;
     let buf = UDP_SOCK_BUF;
-    let tos: i32 = 0xb8;
     let mut disable_reset: i32 = 0;
     let mut bytes_ret: u32 = 0;
     unsafe {
         let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&buf as *const i32).cast(), 4);
         let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, (&buf as *const i32).cast(), 4);
-        let _ = setsockopt(raw, IPPROTO_IP, IP_TOS, (&tos as *const i32).cast(), 4);
         let _ = WSAIoctl(
             raw,
             SIO_UDP_CONNRESET,
@@ -87,7 +84,7 @@ fn tune_udp_socket(sock: &UdpSocket) {
 struct DupPacket {
     due: Instant,
     len: u16,
-    data: [u8; 660],
+    data: [u8; 1408],
 }
 
 fn high_res_sleep(wait: Duration, timer: *mut core::ffi::c_void) {
@@ -177,6 +174,12 @@ impl Vpn {
         let (tx, rx) = mpsc::sync_channel::<DupPacket>(256);
         if self.dup_tx.set(tx).is_ok() {
             thread::spawn(move || {
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+                    );
+                }
                 let timer = unsafe {
                     CreateWaitableTimerExW(
                         null(),
@@ -229,18 +232,20 @@ impl Vpn {
             let mut wrapped = [0u8; 2048];
             if let Some(pkt) = cloak.wrap_v4(frame, seq, want_dup, &mut wrapped) {
                 self.sock.send(pkt)?;
+            } else {
+                return Err(io::Error::other("Cloak wrap failed"));
             }
             let is_handshake = frame.len() <= 160 && matches!(frame.first(), Some(1..=3));
             if (is_handshake || (want_dup && allow_dup))
                 && frame.len() <= DUP_MAX_WG
                 && let Some(tx) = self.dup_tx.get()
                 && let Some(pkt2) = cloak.wrap_v4(frame, seq, want_dup, &mut wrapped)
-                && pkt2.len() <= 660
+                && pkt2.len() <= 1408
             {
                 let mut item = DupPacket {
                     due: Instant::now() + DUP_DELAY,
                     len: pkt2.len() as u16,
-                    data: [0; 660],
+                    data: [0; 1408],
                 };
                 item.data[..pkt2.len()].copy_from_slice(pkt2);
                 let _ = tx.try_send(item);
@@ -280,6 +285,13 @@ impl Vpn {
             let mut pieces = crate::fragments::Fragments::default();
             let mut dedup = DedupWindow::default();
             while let Some(s) = link.upgrade() {
+                if tick.elapsed() >= Duration::from_millis(200) {
+                    let timer_res = s.tun.lock().unwrap().update_timers(&mut plain);
+                    if let TunnResult::WriteToNetwork(b) = timer_res {
+                        let _ = s.send_wire(b, false);
+                    }
+                    tick = Instant::now();
+                }
                 match s.sock.recv(&mut raw) {
                     Ok(mut n) => {
                         let slice: &[u8] = if let Some(cloak) = &s.cloak {
@@ -342,13 +354,6 @@ impl Vpn {
                     }
                     Err(_) => thread::sleep(Duration::from_millis(2)),
                 }
-                if tick.elapsed() >= Duration::from_millis(200) {
-                    let timer_res = s.tun.lock().unwrap().update_timers(&mut plain);
-                    if let TunnResult::WriteToNetwork(b) = timer_res {
-                        let _ = s.send_wire(b, false);
-                    }
-                    tick = Instant::now();
-                }
             }
         });
     }
@@ -372,7 +377,7 @@ pub fn verify(s: &Arc<Vpn>, mut data: impl FnMut(&mut [u8]) + Send + 'static) ->
         }
     });
     let mut out = [0; 512];
-    for wait_ms in [400u64, 700, 1000, 1200] {
+    for wait_ms in [400u64, 900, 1200, 1500, 1600] {
         let start = Instant::now();
         s.send(&request, &mut out)?;
         if b.recv_timeout(Duration::from_millis(wait_ms)).is_ok() {

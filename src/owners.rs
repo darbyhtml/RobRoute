@@ -195,29 +195,49 @@ fn unique(pids: impl Iterator<Item = u32>) -> Option<u32> {
     }
     one
 }
-pub fn owner(f: Flow, buf: &mut Vec<u32>) -> Option<u32> {
-    let a = lookup(f, buf, false)?;
-    if f.proto == 6 && a.is_some() {
-        return a;
-    }
-    let b = lookup(f, buf, true).unwrap_or(None);
-    unique(a.into_iter().chain(b))
+
+/// Short-lived snapshot cache of Windows TCP/UDP owner tables (single-threaded, zero mutexes).
+/// Cuts kernel NSI table dumps dramatically during background SYN / UDP bursts while still
+/// refreshing immediately on cache misses so brand-new game sockets are never missed.
+#[derive(Default)]
+pub struct OwnerTables {
+    tcp4: Vec<u32>,
+    tcp4_at: Option<std::time::Instant>,
+    tcp6: Vec<u32>,
+    tcp6_at: Option<std::time::Instant>,
+    udp4: Vec<u32>,
+    udp4_at: Option<std::time::Instant>,
+    udp6: Vec<u32>,
+    udp6_at: Option<std::time::Instant>,
 }
-fn lookup(f: Flow, buf: &mut Vec<u32>, v6: bool) -> Option<Option<u32>> {
-    let tcp = f.proto == 6;
-    let entry = match (v6, tcp) {
-        (true, true) => 14,
-        (true, false) => 7,
-        (false, true) => 6,
-        (false, false) => 3,
-    };
+
+const TABLE_TTL: std::time::Duration = std::time::Duration::from_millis(80);
+
+impl OwnerTables {
+    pub fn owner(&mut self, f: Flow, now: std::time::Instant) -> Option<u32> {
+        if f.proto == 6 {
+            let a = lookup_cached(f, false, true, &mut self.tcp4, &mut self.tcp4_at, now)?;
+            if a.is_some() {
+                return a;
+            }
+            let b = lookup_cached(f, true, true, &mut self.tcp6, &mut self.tcp6_at, now)
+                .unwrap_or(None);
+            return unique(a.into_iter().chain(b));
+        }
+        let a = lookup_cached(f, false, false, &mut self.udp4, &mut self.udp4_at, now)?;
+        let b = lookup_cached(f, true, false, &mut self.udp6, &mut self.udp6_at, now)
+            .unwrap_or(None);
+        unique(a.into_iter().chain(b))
+    }
+}
+
+fn fetch_table(buf: &mut Vec<u32>, v6: bool, tcp: bool) -> bool {
     let family = if v6 { 23 } else { 2 };
     if buf.is_empty() {
-        buf.resize(4096, 0)
+        buf.resize(4096, 0);
     }
     for _ in 0..3 {
         let mut len = (buf.len() * 4) as u32;
-        // The IPv4 owner tables contain a u32 count followed by 6 or 3 u32s per row.
         let error = unsafe {
             if tcp {
                 GetExtendedTcpTable(
@@ -225,7 +245,7 @@ fn lookup(f: Flow, buf: &mut Vec<u32>, v6: bool) -> Option<Option<u32>> {
                     &mut len,
                     0,
                     family,
-                    TCP_TABLE_OWNER_PID_ALL,
+                    TCP_TABLE_OWNER_PID_CONNECTIONS,
                     0,
                 )
             } else {
@@ -243,48 +263,84 @@ fn lookup(f: Flow, buf: &mut Vec<u32>, v6: bool) -> Option<Option<u32>> {
             buf.resize(len as usize / 4 + 256, 0);
             continue;
         }
-        if error != 0 {
-            return None;
-        }
-        let rows = buf.get(1..1 + buf[0] as usize * entry)?.chunks_exact(entry);
-        let local = u32::from_ne_bytes(f.local);
-        let port = f.port.to_be() as u32;
-        let mut candidates = rows.filter_map(|r| {
-            if v6 {
-                let mapped = r[..3] == [0, 0, 0xffff0000] && r[3] == local;
-                if r[5] & 0xffff != port {
-                    return None;
-                }
-                if tcp {
-                    (mapped
-                        && r[6..9] == [0, 0, 0xffff0000]
-                        && r[9] == u32::from_ne_bytes(f.remote)
-                        && r[11] & 0xffff == f.peer.to_be() as u32
-                        && r[12] != 11)
-                        .then_some(r[13])
-                } else {
-                    (mapped || r[..4] == [0; 4]).then_some(r[6])
-                }
-            } else if tcp {
-                (r[1] == local
-                    && r[2] & 0xffff == port
-                    && r[3] == u32::from_ne_bytes(f.remote)
-                    && r[4] & 0xffff == f.peer.to_be() as u32
-                    && r[0] != 11)
-                    .then_some(r[5])
-            } else {
-                ((r[0] == 0 || r[0] == local) && r[1] & 0xffff == port).then_some(r[2])
-            }
-        });
-        let Some(pid) = candidates.next() else {
-            return Some(None);
-        };
-        if pid == 0 || candidates.any(|other| other != pid) {
-            return None;
-        }
-        return Some(Some(pid));
+        return error == 0;
     }
-    None
+    false
+}
+
+fn scan_table(f: Flow, buf: &[u32], v6: bool, tcp: bool) -> Option<Option<u32>> {
+    let entry = match (v6, tcp) {
+        (true, true) => 14,
+        (true, false) => 7,
+        (false, true) => 6,
+        (false, false) => 3,
+    };
+    let count = *buf.first()? as usize;
+    let rows = buf.get(1..1 + count * entry)?.chunks_exact(entry);
+    let local = u32::from_ne_bytes(f.local);
+    let port = f.port.to_be() as u32;
+    let mut candidates = rows.filter_map(|r| {
+        if v6 {
+            let mapped = r[..3] == [0, 0, 0xffff0000] && r[3] == local;
+            if r[5] & 0xffff != port {
+                return None;
+            }
+            if tcp {
+                (mapped
+                    && r[6..9] == [0, 0, 0xffff0000]
+                    && r[9] == u32::from_ne_bytes(f.remote)
+                    && r[11] & 0xffff == f.peer.to_be() as u32
+                    && r[12] != 11)
+                    .then_some(r[13])
+            } else {
+                (mapped || r[..4] == [0; 4]).then_some(r[6])
+            }
+        } else if tcp {
+            (r[1] == local
+                && r[2] & 0xffff == port
+                && r[3] == u32::from_ne_bytes(f.remote)
+                && r[4] & 0xffff == f.peer.to_be() as u32
+                && r[0] != 11)
+                .then_some(r[5])
+        } else {
+            ((r[0] == 0 || r[0] == local) && r[1] & 0xffff == port).then_some(r[2])
+        }
+    });
+    let Some(pid) = candidates.next() else {
+        return Some(None);
+    };
+    if pid == 0 || candidates.any(|other| other != pid) {
+        return None;
+    }
+    Some(Some(pid))
+}
+
+fn lookup_cached(
+    f: Flow,
+    v6: bool,
+    tcp: bool,
+    buf: &mut Vec<u32>,
+    fetched_at: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<Option<u32>> {
+    let fresh = fetched_at.is_some_and(|t| now.saturating_duration_since(t) < TABLE_TTL);
+    if fresh {
+        match scan_table(f, buf, v6, tcp) {
+            Some(Some(pid)) => return Some(Some(pid)),
+            None => return None,
+            Some(None) => {} // Miss: refresh once so brand-new game sockets are never missed.
+        }
+    }
+    if !fetch_table(buf, v6, tcp) {
+        *fetched_at = None;
+        return None;
+    }
+    *fetched_at = Some(now);
+    scan_table(f, buf, v6, tcp)
+}
+#[cfg(test)]
+pub fn owner(f: Flow, _buf: &mut Vec<u32>) -> Option<u32> {
+    OwnerTables::default().owner(f, std::time::Instant::now())
 }
 #[test]
 fn shared_udp_is_not_attributed() {
