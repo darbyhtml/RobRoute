@@ -222,7 +222,7 @@ impl Vpn {
         }
     }
 
-    fn send_wire(&self, frame: &[u8]) -> io::Result<()> {
+    fn send_wire(&self, frame: &[u8], allow_dup: bool) -> io::Result<()> {
         if let Some(cloak) = &self.cloak {
             let want_dup = self.redundancy.load(Relaxed);
             let seq = self.tx_seq.fetch_add(1, Relaxed).wrapping_add(1);
@@ -231,7 +231,7 @@ impl Vpn {
                 self.sock.send(pkt)?;
             }
             let is_handshake = frame.len() <= 160 && matches!(frame.first(), Some(1..=3));
-            if (is_handshake || want_dup)
+            if (is_handshake || (want_dup && allow_dup))
                 && frame.len() <= DUP_MAX_WG
                 && let Some(tx) = self.dup_tx.get()
                 && let Some(pkt2) = cloak.wrap_v4(frame, seq, want_dup, &mut wrapped)
@@ -252,10 +252,14 @@ impl Vpn {
     }
 
     pub fn send(&self, packet: &[u8], out: &mut [u8]) -> io::Result<()> {
+        self.send_with_dup(packet, out, true)
+    }
+
+    pub fn send_with_dup(&self, packet: &[u8], out: &mut [u8], allow_dup: bool) -> io::Result<()> {
         // Release self.tun Mutex BEFORE send_wire() to eliminate RX/TX contention jitter!
         let res = self.tun.lock().unwrap().encapsulate(packet, out);
         match res {
-            TunnResult::WriteToNetwork(frame) => self.send_wire(frame),
+            TunnResult::WriteToNetwork(frame) => self.send_wire(frame, allow_dup),
             TunnResult::Done => Ok(()),
             _ => Err(io::Error::other("WireGuard не принял пакет")),
         }
@@ -307,7 +311,7 @@ impl Vpn {
                                 .decapsulate(None, input, &mut plain);
                             match res {
                                 TunnResult::WriteToNetwork(b) => {
-                                    let _ = s.send_wire(b);
+                                    let _ = s.send_wire(b, false);
                                     n = 0;
                                 }
                                 TunnResult::WriteToTunnelV4(p, _) => {
@@ -341,7 +345,7 @@ impl Vpn {
                 if tick.elapsed() >= Duration::from_millis(200) {
                     let timer_res = s.tun.lock().unwrap().update_timers(&mut plain);
                     if let TunnResult::WriteToNetwork(b) = timer_res {
-                        let _ = s.send_wire(b);
+                        let _ = s.send_wire(b, false);
                     }
                     tick = Instant::now();
                 }

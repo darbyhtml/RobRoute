@@ -175,7 +175,7 @@ fn run() -> io::Result<()> {
     let ctrl = control()
         .or_else(|_| control())
         .unwrap_or_else(|e| selftest_failure(183, e));
-    st.start(s, path, true).unwrap_or_else(|e| {
+    st.start(s, Some(path), true).unwrap_or_else(|e| {
         eprintln!("WinDivert не запущен. Код {:?}", e.raw_os_error());
         selftest_failure(184, e)
     });

@@ -195,3 +195,148 @@ fn icmp_unreachable_reply_is_valid() {
     assert_eq!(sum(&reply[..20], 0), 0);
     assert_eq!(sum(&reply[20..], 0), 0);
 }
+#[test]
+fn discord_directory_matcher_blocks_spoofing() {
+    let dirs = vec![
+        r"c:\users\tester\appdata\local\discord\".to_string(),
+        r"c:\users\tester\appdata\local\vesktop\".to_string(),
+    ];
+    assert!(owners::is_discord_image(
+        r"C:\Users\Tester\AppData\Local\Discord\app-1.0.9273\Discord.exe",
+        &dirs
+    ));
+    assert!(owners::is_discord_image(
+        r"C:\Users\Tester\AppData\Local\Discord\Update.exe",
+        &dirs
+    ));
+    assert!(owners::is_discord_image(
+        r"\\?\C:\Users\Tester\AppData\Local\Vesktop\Vesktop.exe",
+        &dirs
+    ));
+    assert!(!owners::is_discord_image(
+        r"C:\Users\Tester\AppData\Local\DiscordEvil\Discord.exe",
+        &dirs
+    ));
+    assert!(!owners::is_discord_image(
+        r"C:\Users\Tester\AppData\Local\Discord\malware.exe",
+        &dirs
+    ));
+    assert!(!owners::is_discord_image(
+        r"C:\Temp\Discord.exe",
+        &dirs
+    ));
+}
+#[test]
+fn lso_tcp_segmentation_and_udp_mtu_enforcement() {
+    // 1) Windows LSOv2 TCP super-packet (3000B payload, ip.TotalLength == 0)
+    let payload: Vec<u8> = (0..3000).map(|i| (i * 31 + 7) as u8).collect();
+    let mut tcp = vec![0u8; 40 + payload.len()];
+    tcp[0] = 0x45;
+    tcp[2..4].copy_from_slice(&0u16.to_be_bytes()); // LSOv2 zero total length!
+    tcp[4..6].copy_from_slice(&100u16.to_be_bytes());
+    tcp[8] = 64;
+    tcp[9] = 6;
+    tcp[12..16].copy_from_slice(&[192, 168, 1, 9]);
+    tcp[16..20].copy_from_slice(&[162, 159, 138, 232]);
+    tcp[20..22].copy_from_slice(&50000u16.to_be_bytes());
+    tcp[22..24].copy_from_slice(&443u16.to_be_bytes());
+    tcp[24..28].copy_from_slice(&1000u32.to_be_bytes());
+    tcp[32] = 0x50;
+    tcp[33] = 0x19; // ACK | PSH | FIN
+    tcp[40..].copy_from_slice(&payload);
+    assert!(Flow::from(&tcp, true).is_some());
+
+    let mut segs: Vec<Vec<u8>> = Vec::new();
+    let (sent, dropped) = packet::dispatch_outbound(
+        &mut tcp,
+        LOCAL,
+        packet::TUNNEL_MTU,
+        |s| {
+            segs.push(s.to_vec());
+            true
+        },
+        |_| panic!("unexpected ICMP for TCP"),
+    );
+    assert_eq!((sent, dropped), (3, 0));
+    let mut joined = Vec::new();
+    let mut expected_seq = 1000u32;
+    for (i, s) in segs.iter().enumerate() {
+        assert!(s.len() <= packet::TUNNEL_MTU);
+        assert_eq!(u16::from_be_bytes([s[2], s[3]]) as usize, s.len());
+        assert_eq!(u32::from_be_bytes([s[24], s[25], s[26], s[27]]), expected_seq);
+        assert_eq!(sum(&s[..20], 0), 0);
+        if i + 1 < segs.len() {
+            assert_eq!(s[33] & 0x09, 0); // FIN & PSH cleared on non-final segments
+        } else {
+            assert_eq!(s[33], 0x19); // preserved on final segment
+        }
+        joined.extend_from_slice(&s[40..]);
+        expected_seq += (s.len() - 40) as u32;
+    }
+    assert_eq!(joined, payload);
+
+    // 2) Oversized DF=1 UDP packet emits ICMPv4 Type 3 Code 4 MTU=1320
+    let mut udp_df = vec![0u8; 1450];
+    udp_df[0] = 0x45;
+    udp_df[2..4].copy_from_slice(&1450u16.to_be_bytes());
+    udp_df[6] = 0x40; // DF=1
+    udp_df[8] = 64;
+    udp_df[9] = 17;
+    udp_df[12..16].copy_from_slice(&[192, 168, 1, 9]);
+    udp_df[16..20].copy_from_slice(&[162, 159, 136, 234]);
+    udp_df[24..26].copy_from_slice(&1430u16.to_be_bytes());
+    let mut icmps = Vec::new();
+    let (s2, d2) = packet::dispatch_outbound(
+        &mut udp_df,
+        LOCAL,
+        packet::TUNNEL_MTU,
+        |_| panic!("DF=1 oversized UDP must not tunnel directly"),
+        |r| icmps.push(r.to_vec()),
+    );
+    assert_eq!((s2, d2), (0, 0));
+    assert_eq!(icmps.len(), 1);
+    assert_eq!(icmps[0][20], 3);
+    assert_eq!(icmps[0][21], 4);
+    assert_eq!(u16::from_be_bytes([icmps[0][26], icmps[0][27]]), 1320);
+    assert_eq!(sum(&icmps[0][..20], 0), 0);
+    assert_eq!(sum(&icmps[0][20..], 0), 0);
+
+    // 3) Oversized DF=0 UDP packet fragments cleanly under MTU and reassembles identically!
+    let mut udp_frag = vec![0u8; 2000];
+    udp_frag[0] = 0x45;
+    udp_frag[2..4].copy_from_slice(&2000u16.to_be_bytes());
+    udp_frag[4..6].copy_from_slice(&777u16.to_be_bytes());
+    udp_frag[8] = 64;
+    udp_frag[9] = 17;
+    udp_frag[12..16].copy_from_slice(&[192, 168, 1, 9]);
+    udp_frag[16..20].copy_from_slice(&[162, 159, 136, 234]);
+    udp_frag[24..26].copy_from_slice(&1980u16.to_be_bytes());
+    for (i, b) in udp_frag[28..].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(19);
+    }
+    let orig_data = udp_frag[28..].to_vec();
+    let mut frags = Vec::new();
+    let (s3, d3) = packet::dispatch_outbound(
+        &mut udp_frag,
+        LOCAL,
+        packet::TUNNEL_MTU,
+        |f| {
+            assert!(f.len() <= packet::TUNNEL_MTU);
+            assert_eq!(sum(&f[..20], 0), 0);
+            frags.push(f.to_vec());
+            true
+        },
+        |_| panic!("unexpected ICMP for DF=0 UDP"),
+    );
+    assert_eq!((s3, d3), (2, 0));
+    let mut reasm = fragments::Fragments::default();
+    for f in &mut frags {
+        assert_eq!(&f[12..16], &LOCAL);
+        f[12..20].rotate_left(4); // simulate inbound dst == LOCAL for Fragments reassembler
+    }
+    assert!(reasm.push(&frags[0]).is_none());
+    let full = reasm.push(&frags[1]).unwrap();
+    assert_eq!(full.len(), 2000);
+    assert_eq!(&full[16..20], &LOCAL);
+    assert_eq!(&full[28..], orig_data.as_slice());
+}

@@ -35,6 +35,7 @@ pub struct Profile {
     pub hwid: String,
     pub expires_at: u64,
     pub cloak_psk: Option<[u8; 32]>,
+    pub allow_discord: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -569,24 +570,29 @@ fn parse_servers_from_json(text: &str) -> Vec<Server> {
 fn serialize(p: &Profile) -> String {
     let psk = p.cloak_psk.map(|k| hex_lower(&k)).unwrap_or_default();
     format!(
-        "v2\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "v3\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         p.code,
         p.label.replace('\n', " "),
         Ipv4Addr::from(p.tunnel_ip),
         p.hwid,
         p.expires_at,
-        psk
+        psk,
+        if p.allow_discord { "1" } else { "0" }
     )
 }
 
 fn deserialize(s: &str) -> Option<Profile> {
     let lines: Vec<&str> = s.lines().collect();
-    if lines.len() < 6 || !matches!(lines[0], "v1" | "v2") {
+    if lines.len() < 6 || !matches!(lines[0], "v1" | "v2" | "v3") {
         return None;
     }
     let ip: Ipv4Addr = lines[3].trim().parse().ok()?;
     let expires_at: u64 = lines[5].trim().parse().ok()?;
     let cloak_psk = lines.get(6).and_then(|h| servers::parse_hex32(h));
+    let allow_discord = match lines.get(7).map(|s| s.trim()) {
+        Some("1") => true,
+        _ => false,
+    };
     Some(Profile {
         code: lines[1].trim().to_owned(),
         label: lines[2].trim().to_owned(),
@@ -594,6 +600,7 @@ fn deserialize(s: &str) -> Option<Profile> {
         hwid: lines[4].trim().to_owned(),
         expires_at,
         cloak_psk,
+        allow_discord,
     })
 }
 
@@ -732,6 +739,7 @@ pub fn activate(raw_code: &str) -> Result<Profile, String> {
     let label = json_str(&text, "label").unwrap_or_else(|| "Друг".into());
     let expires_at = json_u64(&text, "expires_at").unwrap_or(0);
     let cloak_psk = json_str(&text, "cloak_psk").and_then(|h| servers::parse_hex32(&h));
+    let allow_discord = json_bool(&text, "allow_discord").unwrap_or(false);
     let remote_srvs = parse_servers_from_json(&text);
     if !remote_srvs.is_empty() {
         servers::save_remote_cache(&remote_srvs);
@@ -743,6 +751,7 @@ pub fn activate(raw_code: &str) -> Result<Profile, String> {
         hwid: my_hwid,
         expires_at,
         cloak_psk,
+        allow_discord,
     };
     save(&prof).map_err(|e| format!("Не удалось сохранить профиль: {e}"))?;
     Ok(prof)
@@ -792,6 +801,9 @@ pub fn sync_profile(current: &Profile) -> SyncResult {
     }
     if let Some(psk) = json_str(&text, "cloak_psk").and_then(|h| servers::parse_hex32(&h)) {
         updated.cloak_psk = Some(psk);
+    }
+    if let Some(ad) = json_bool(&text, "allow_discord") {
+        updated.allow_discord = ad;
     }
     let remote_srvs = parse_servers_from_json(&text);
     if !remote_srvs.is_empty() {
@@ -920,6 +932,7 @@ pub fn build_diagnostics(
     sent: u64,
     recv: u64,
     rescued: u64,
+    discord_flag: Option<bool>,
 ) -> String {
     let masked = if code.len() >= 9 {
         format!("{}****", &code[..code.len() - 4])
@@ -931,10 +944,14 @@ pub fn build_diagnostics(
     } else {
         format!("{days_left}д")
     };
+    let discord_s = match discord_flag {
+        Some(on) => format!(" Discord={}", on as u8),
+        None => String::new(),
+    };
     let mut out = format!(
         "RobRoute v{} | ключ: {masked} ({term}) | сервер: {server} | игра: {game}\n\
          Статус: {mode_str} | пинг: {ping} мс ±{jitter} | потери: {loss}% | ↑{sent} ↓{recv} | спасено: {rescued}\n\
-         Флаги: EU={} DPI={} Анти-потери={} Авто={}\n",
+         Флаги: EU={} DPI={} Анти-потери={} Авто={}{discord_s}\n",
         env!("CARGO_PKG_VERSION"),
         (prefs & 8 != 0) as u8,
         (prefs & 16 != 0) as u8,

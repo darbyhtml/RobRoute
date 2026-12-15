@@ -1,6 +1,6 @@
 use crate::{
     driver::{Address, Driver},
-    owners,
+    owners::{self, MatchKind},
     packet::{self, Flow},
     vpn::Vpn,
 };
@@ -18,7 +18,19 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-type Mapped = ([u8; 4], Address, Instant);
+struct InboundFlow {
+    orig_local: [u8; 4],
+    addr: Address,
+    kind: MatchKind,
+    expires: Instant,
+    closing: bool,
+}
+struct OutFlow {
+    kind: MatchKind,
+    orig_local: [u8; 4],
+    expires: Instant,
+    closing: bool,
+}
 
 const PROBE_WINDOW: usize = 30;
 
@@ -80,8 +92,14 @@ pub struct Route {
     vpn: OnceLock<Weak<Vpn>>,
     stopping: AtomicBool,
     finished: AtomicBool,
-    inbound: Mutex<HashMap<Flow, Mapped>>,
+    inbound: Mutex<HashMap<Flow, InboundFlow>>,
+    target_path: Mutex<Option<PathBuf>>,
+    target_gen: AtomicU64,
+    pub discord: AtomicBool,
+    discord_gen: AtomicU64,
     pub sent: AtomicU64,
+    pub game_sent: AtomicU64,
+    pub discord_sent: AtomicU64,
     pub received: AtomicU64,
     pub direct: AtomicU64,
     pub dropped: AtomicU64,
@@ -142,6 +160,22 @@ impl Route {
             wg.set_redundancy(on);
         }
     }
+    pub fn set_discord(&self, on: bool) {
+        self.discord.store(on, Release);
+        if !on {
+            self.inbound
+                .lock()
+                .unwrap()
+                .retain(|_, v| v.kind != MatchKind::Discord);
+        }
+        self.discord_gen.fetch_add(1, Release);
+    }
+    pub fn set_game(&self, path: Option<PathBuf>, is_rob_run: bool) {
+        *self.target_path.lock().unwrap() = path;
+        self.is_rob_run.store(is_rob_run, Relaxed);
+        self.pid.store(0, Relaxed);
+        self.target_gen.fetch_add(1, Release);
+    }
     pub fn rescued(&self) -> u64 {
         self.vpn
             .get()
@@ -201,14 +235,24 @@ impl Route {
         if f.local != packet::local_ip() {
             return;
         }
+        let now = Instant::now();
+        let in_closing = f.proto == 6 && (p[(p[0] as usize & 15) * 4 + 13] & 0x05) != 0;
         let entry = {
             let mut map = self.inbound.lock().unwrap();
             if let Some(v) = map.get_mut(&f) {
-                if v.2.elapsed() < Duration::from_secs(180) {
-                    if v.2.elapsed() > Duration::from_secs(30) {
-                        v.2 = Instant::now();
+                if v.expires > now {
+                    if in_closing {
+                        v.closing = true;
+                        let cap = now + Duration::from_secs(15);
+                        if v.expires > cap {
+                            v.expires = cap;
+                        }
+                    } else if !v.closing
+                        && v.expires.saturating_duration_since(now) < Duration::from_secs(150)
+                    {
+                        v.expires = now + Duration::from_secs(180);
                     }
-                    Some((v.0, v.1))
+                    Some((v.orig_local, v.addr))
                 } else {
                     None
                 }
@@ -228,7 +272,13 @@ impl Route {
             }
         }
     }
-    pub fn start(self: &Arc<Self>, vpn: Arc<Vpn>, path: PathBuf, test: bool) -> io::Result<()> {
+    pub fn start(
+        self: &Arc<Self>,
+        vpn: Arc<Vpn>,
+        path: Option<PathBuf>,
+        test: bool,
+    ) -> io::Result<()> {
+        *self.target_path.lock().unwrap() = path;
         let server_ip = vpn.server_ip;
         let d = Driver::open(test, server_ip)?;
         let _ = self.vpn.set(Arc::downgrade(&vpn));
@@ -273,7 +323,7 @@ impl Route {
                     windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
                 );
             }
-            if let Err(e) = state.capture(&vpn, &d, path)
+            if let Err(e) = state.capture(&vpn, &d)
                 && !state.stopping.load(Acquire)
             {
                 eprintln!("Фильтр остановился. {e}");
@@ -284,22 +334,48 @@ impl Route {
         });
         Ok(())
     }
-    fn capture(&self, vpn: &Vpn, d: &Driver, path: PathBuf) -> io::Result<()> {
+    fn capture(&self, vpn: &Vpn, d: &Driver) -> io::Result<()> {
         let mut buf = vec![0; 65536];
         let mut enc = vec![0; 66000];
-        let mut cache: HashMap<Flow, (bool, Instant)> = HashMap::new();
+        let mut cache: HashMap<Flow, (MatchKind, Instant)> = HashMap::new();
         // UDP ownership depends on local (ip, port), not remote peer; caching per socket cuts GetExtendedUdpTable calls.
-        let mut udp_sockets: HashMap<([u8; 4], u16), (bool, Instant)> = HashMap::new();
-        let mut pids: HashMap<u32, (bool, Instant)> = HashMap::new();
-        let mut known_out: HashMap<Flow, ([u8; 4], Instant)> = HashMap::new();
+        let mut udp_sockets: HashMap<([u8; 4], u16), (MatchKind, Instant)> = HashMap::new();
+        let mut pids: HashMap<u32, (MatchKind, Instant)> = HashMap::new();
+        let mut known_out: HashMap<Flow, OutFlow> = HashMap::new();
         let mut table = Vec::new();
         let mut sweep = Instant::now();
+        let discord_dirs = owners::discord_dirs();
+        let mut game_path = self.target_path.lock().unwrap().clone();
+        let mut seen_target_gen = self.target_gen.load(Acquire);
+        let mut seen_discord_gen = self.discord_gen.load(Acquire);
+        let mut discord_on = self.discord.load(Acquire);
         loop {
             let (addr, n) = d.read(&mut buf)?;
             let p = &mut buf[..n];
             if self.stopping.load(Acquire) {
                 let _ = d.write(p, &addr);
                 continue;
+            }
+            let tg = self.target_gen.load(Acquire);
+            if tg != seen_target_gen {
+                seen_target_gen = tg;
+                game_path = self.target_path.lock().unwrap().clone();
+                cache.clear();
+                udp_sockets.clear();
+                pids.clear();
+            }
+            let dg = self.discord_gen.load(Acquire);
+            if dg != seen_discord_gen {
+                seen_discord_gen = dg;
+                discord_on = self.discord.load(Acquire);
+                cache.clear();
+                udp_sockets.clear();
+                pids.clear();
+                if !discord_on {
+                    let mut map = self.inbound.lock().unwrap();
+                    map.retain(|_, v| v.kind != MatchKind::Discord);
+                    known_out.retain(|_, v| v.kind != MatchKind::Discord);
+                }
             }
             // Optional EU-only mode rejects ICMP probes to Moscow EdgeCenter proxies immediately (ROB RUN profile).
             if p.len() >= 28 && p[0] >> 4 == 4 && p[9] == 1 {
@@ -324,65 +400,71 @@ impl Route {
                 cache.retain(|_, (_, t)| *t > now);
                 udp_sockets.retain(|_, (_, t)| *t > now);
                 pids.retain(|_, (_, t)| *t > now);
-                known_out.retain(|_, (_, t)| now.saturating_duration_since(*t).as_secs() < 210);
-                self.inbound
-                    .lock()
-                    .unwrap()
-                    .retain(|_, v| now.saturating_duration_since(v.2).as_secs() < 180);
+                known_out.retain(|_, v| v.expires > now);
+                self.inbound.lock().unwrap().retain(|_, v| v.expires > now);
                 sweep = now;
             }
             // Never route an unrecognized owner, a shared UDP endpoint or a helper by name.
-            let syn = f.proto == 6 && p[(p[0] as usize & 15) * 4 + 13] & 2 != 0;
-            let selected = if f.proto == 17
-                && let Some(&mut (game, ref mut till)) = udp_sockets.get_mut(&(f.local, f.port))
+            let tcp_flags = if f.proto == 6 {
+                p[(p[0] as usize & 15) * 4 + 13]
+            } else {
+                0
+            };
+            let syn = f.proto == 6 && tcp_flags & 2 != 0;
+            let kind = if f.proto == 17
+                && let Some(&mut (matched, ref mut till)) = udp_sockets.get_mut(&(f.local, f.port))
                 && *till > now
             {
-                if game && till.saturating_duration_since(now) < Duration::from_secs(5) {
+                if matched != MatchKind::None
+                    && till.saturating_duration_since(now) < Duration::from_secs(5)
+                {
                     *till = now + Duration::from_secs(15);
                 }
-                game
-            } else if let Some((game, till)) = cache.get(&f)
-                && *till > now
+                matched
+            } else if let Some(&(matched, till)) = cache.get(&f)
+                && till > now
                 && !syn
             {
-                *game
+                matched
             } else if f.proto == 6 && !syn {
                 // Existing TCP connections keep their original path without locking self.inbound!
-                let game = known_out
+                let matched = known_out
                     .get(&f.translated())
-                    .is_some_and(|v| v.0 == f.local);
+                    .filter(|v| v.orig_local == f.local && v.expires > now)
+                    .map_or(MatchKind::None, |v| v.kind);
                 if cache.len() > 8192 {
                     cache.clear();
                 }
-                let ttl = if game {
+                let ttl = if matched != MatchKind::None {
                     Duration::from_secs(10)
                 } else {
                     Duration::from_secs(4)
                 };
-                cache.insert(f, (game, now + ttl));
-                game
+                cache.insert(f, (matched, now + ttl));
+                matched
             } else {
                 let pid = owners::owner(f, &mut table).unwrap_or(0);
-                let game = if pid == 0 {
-                    false
-                } else if let Some(&(matched, till)) = pids.get(&pid)
+                let active_dirs: &[String] = if discord_on { &discord_dirs } else { &[] };
+                let matched = if pid == 0 {
+                    MatchKind::None
+                } else if let Some(&(m, till)) = pids.get(&pid)
                     && till > now
                 {
-                    matched
+                    m
                 } else {
-                    let matched = owners::matches(pid, &path);
+                    let m = owners::classify(pid, game_path.as_deref(), active_dirs);
                     if pids.len() > 1024 {
                         pids.clear();
                     }
-                    let pid_ttl = if matched {
+                    let pid_ttl = if m != MatchKind::None {
                         Duration::from_secs(10)
                     } else {
                         Duration::from_secs(3)
                     };
-                    pids.insert(pid, (matched, now + pid_ttl));
-                    matched
+                    pids.insert(pid, (m, now + pid_ttl));
+                    m
                 };
-                if game {
+                if matched == MatchKind::Game {
                     self.pid.store(pid as u64, Relaxed);
                 }
                 if pid != 0 {
@@ -390,37 +472,43 @@ impl Route {
                         if udp_sockets.len() > 4096 {
                             udp_sockets.clear();
                         }
-                        let udp_ttl = if game {
+                        let udp_ttl = if matched != MatchKind::None {
                             Duration::from_secs(15)
                         } else {
                             Duration::from_secs(4)
                         };
-                        udp_sockets.insert((f.local, f.port), (game, now + udp_ttl));
+                        udp_sockets.insert((f.local, f.port), (matched, now + udp_ttl));
                     } else {
                         if cache.len() > 8192 {
                             cache.clear();
                         }
-                        let tcp_ttl = if game {
+                        let tcp_ttl = if matched != MatchKind::None {
                             Duration::from_secs(10)
                         } else {
                             Duration::from_secs(4)
                         };
-                        cache.insert(f, (game, now + tcp_ttl));
+                        cache.insert(f, (matched, now + tcp_ttl));
                     }
                 }
-                if !game && (pid != 0 || syn) && known_out.remove(&f.translated()).is_some() {
+                if matched == MatchKind::None
+                    && (pid != 0 || syn)
+                    && known_out.remove(&f.translated()).is_some()
+                {
                     self.inbound.lock().unwrap().remove(&f.translated());
                 }
-                game
+                matched
             };
-            if !selected {
+            if kind == MatchKind::None {
                 if d.write(p, &addr).is_err() {
                     self.dropped.fetch_add(1, Relaxed);
                 }
                 continue;
             }
-            // Never boomerang Moscow EdgeCenter proxies through the Netherlands VPS (ROB RUN profile).
-            if self.is_rob_run.load(Relaxed) && crate::proxies::is_ru_proxy(f.remote) {
+            // Never boomerang Moscow EdgeCenter proxies through the Netherlands VPS (ROB RUN game traffic ONLY).
+            if kind == MatchKind::Game
+                && self.is_rob_run.load(Relaxed)
+                && crate::proxies::is_ru_proxy(f.remote)
+            {
                 if self.eu_only.load(Relaxed) && f.proto == 17 {
                     // EU-only mode: immediately reply ICMP Port Unreachable so the game falls back to EU without timeout wait.
                     if let Some((reply, rlen)) = packet::unreachable(p, 3) {
@@ -443,26 +531,80 @@ impl Route {
                 self.tcp_out.fetch_add(1, Relaxed);
             }
             let key = f.translated();
-            let need_insert = match known_out.get(&key) {
-                Some(&(orig_local, ts)) => {
-                    orig_local != f.local || now.saturating_duration_since(ts).as_secs() >= 30
+            let closing = f.proto == 6 && (tcp_flags & 0x05) != 0; // FIN or RST
+            let need_update = match known_out.get(&key) {
+                Some(cur) => {
+                    if cur.kind != kind || cur.orig_local != f.local || syn {
+                        true
+                    } else if closing {
+                        !cur.closing
+                    } else {
+                        !cur.closing
+                            && cur.expires.saturating_duration_since(now)
+                                < Duration::from_secs(180)
+                    }
                 }
                 None => true,
             };
-            if need_insert {
+            if need_update {
                 let mut map = self.inbound.lock().unwrap();
-                if map.len() >= 4096 && !map.contains_key(&key) {
+                // Reserve top 2048 slots exclusively for Game flows so Discord bursts can never starve a match.
+                let cap = if kind == MatchKind::Game { 8192 } else { 6144 };
+                if map.len() >= cap && !map.contains_key(&key) {
                     self.dropped.fetch_add(1, Relaxed);
                     continue;
                 }
-                map.insert(key, (f.local, addr, now));
-                known_out.insert(key, (f.local, now));
+                let in_exp = if closing {
+                    now + Duration::from_secs(15)
+                } else {
+                    now + Duration::from_secs(180)
+                };
+                let out_exp = if closing {
+                    now + Duration::from_secs(15)
+                } else {
+                    now + Duration::from_secs(210)
+                };
+                map.insert(
+                    key,
+                    InboundFlow {
+                        orig_local: f.local,
+                        addr,
+                        kind,
+                        expires: in_exp,
+                        closing,
+                    },
+                );
+                known_out.insert(
+                    key,
+                    OutFlow {
+                        kind,
+                        orig_local: f.local,
+                        expires: out_exp,
+                        closing,
+                    },
+                );
             }
-            packet::rewrite(p, true, packet::local_ip());
-            if vpn.send(p, &mut enc).is_ok() {
-                self.sent.fetch_add(1, Relaxed);
-            } else {
-                self.dropped.fetch_add(1, Relaxed);
+            // Client-side Anti-Loss x2 duplication is dedicated exclusively to Game UDP (never Discord/TCP ACKs).
+            let allow_dup = kind == MatchKind::Game && f.proto == 17;
+            let (s_cnt, d_cnt) = packet::dispatch_outbound(
+                p,
+                packet::local_ip(),
+                packet::TUNNEL_MTU,
+                |seg| vpn.send_with_dup(seg, &mut enc, allow_dup).is_ok(),
+                |icmp| {
+                    let _ = d.write(icmp, &addr.inbound());
+                },
+            );
+            if s_cnt > 0 {
+                self.sent.fetch_add(s_cnt, Relaxed);
+                if kind == MatchKind::Game {
+                    self.game_sent.fetch_add(s_cnt, Relaxed);
+                } else {
+                    self.discord_sent.fetch_add(s_cnt, Relaxed);
+                }
+            }
+            if d_cnt > 0 {
+                self.dropped.fetch_add(d_cnt, Relaxed);
             }
         }
     }

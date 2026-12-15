@@ -526,6 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "cloak_port": CLOAK_PORT,
                                     "server_pub": SERVER_PUB,
                                     "cloak_psk": CLOAK_PSK,
+                                    "allow_discord": False,
                                     "servers": load_servers_catalog(),
                                 }
                 finally:
@@ -584,6 +585,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "expires_at": 0,
                                 "days_left": -1,
                                 "cloak_psk": CLOAK_PSK,
+                                "allow_discord": True,
                                 "servers": load_servers_catalog(),
                             }
                     elif row["status"] == "revoked":
@@ -619,6 +621,7 @@ class Handler(BaseHTTPRequestHandler):
                             "expires_at": row["expires_at"],
                             "days_left": days_left_of(row["expires_at"], now),
                             "cloak_psk": CLOAK_PSK,
+                            "allow_discord": False,
                             "servers": load_servers_catalog(),
                         }
                 finally:

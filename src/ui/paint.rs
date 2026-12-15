@@ -406,6 +406,23 @@ impl Surface<'_> {
         self.ring_circle(cx, cy, 5.2, 1.3, c);
         self.line((cx - 3.6, cy - 3.6), (cx + 3.6, cy + 3.6), 1.3, c);
     }
+    fn ic_headset(&mut self, cx: f32, cy: f32, c: u32) {
+        let s = self.s;
+        let r = 6.6f32;
+        let arc_cy = cy - 0.2;
+        self.shade((cx - 9., cy - 8.5, cx + 9., cy + 2.5), |u, v, p| {
+            if v > cy + 0.6 {
+                return p;
+            }
+            let d = ((u - cx).hypot(v - arc_cy) - r).abs();
+            let cap = ((cy + 0.6 - v) * s + 0.5).clamp(0., 1.);
+            mix(p, c, ((0.70 - d) * s + 0.5).clamp(0., 1.) * cap)
+        });
+        self.stroke_rect(cx - 6.6, cy + 0.2, 3.4, 5.6, 1.3, 1.35, c);
+        self.stroke_rect(cx + 3.2, cy + 0.2, 3.4, 5.6, 1.3, 1.35, c);
+        self.line((cx + 5.4, cy + 5.8), (cx + 2.6, cy + 7.3), 1.3, c);
+        self.line((cx + 2.6, cy + 7.3), (cx + 0.6, cy + 7.3), 1.3, c);
+    }
     fn ic_check(&mut self, cx: f32, cy: f32, c: u32) {
         self.line((cx - 4.8, cy + 0.3), (cx - 1.3, cy + 3.8), 1.8, c);
         self.line((cx - 1.3, cy + 3.8), (cx + 5.2, cy - 3.6), 1.8, c);
@@ -973,17 +990,17 @@ impl Surface<'_> {
                 self.power_pill(v);
                 self.sparkline(v);
 
-                // 2) Row 1: Game (16..204) + Server (216..404), y = 252..340
+                // 2) Row 1: Game (16..204, live hot-swap!) + Server (216..404), y = 252..340
                 self.tile(
                     16.,
                     252.,
                     188.,
                     88.,
-                    v.can_select() && v.hot == Item::Game,
+                    v.can_pick_game() && v.hot == Item::Game,
                     v.focus == Item::Game,
                     false,
                 );
-                if v.can_select() {
+                if v.can_pick_game() {
                     self.ic_chevron(186., 296., SUBTLE);
                 } else {
                     self.ic_lock(183., 278., SUBTLE);
@@ -1036,11 +1053,30 @@ impl Surface<'_> {
                 self.ic_pulse(240.5, 376., if redund_on { TEXT } else { MUTE });
                 self.toggle_pill(348., 366., v.anim.toggle[6]);
 
-                // 4) Bottom Bar: Only Europe (calm neutral card)
+                // 4) Bottom Row: Full-width Only Europe for friends; balanced 2-col Bento (Only Europe | Discord) for owner
                 let eu_on = v.prefs & 8 != 0;
-                self.tile(16., 452., 388., 58., v.hot == Item::Eu, v.focus == Item::Eu, false);
-                self.ic_globe(39.6, 481., if eu_on { TEXT } else { MUTE });
-                self.toggle_pill(348., 471., v.anim.toggle[4]);
+                if v.can_use_discord() {
+                    let disc_on = v.discord_enabled();
+                    self.tile(16., 452., 188., 68., v.hot == Item::Eu, v.focus == Item::Eu, false);
+                    self.ic_globe(39.6, 475., if eu_on { TEXT } else { MUTE });
+                    self.toggle_pill(148., 465., v.anim.toggle[4]);
+
+                    self.tile(
+                        216.,
+                        452.,
+                        188.,
+                        68.,
+                        v.hot == Item::Discord,
+                        v.focus == Item::Discord,
+                        false,
+                    );
+                    self.ic_headset(239.4, 475., if disc_on { TEXT } else { MUTE });
+                    self.toggle_pill(348., 465., v.anim.toggle[7]);
+                } else {
+                    self.tile(16., 452., 388., 58., v.hot == Item::Eu, v.focus == Item::Eu, false);
+                    self.ic_globe(39.6, 481., if eu_on { TEXT } else { MUTE });
+                    self.toggle_pill(348., 471., v.anim.toggle[4]);
+                }
             }
 
             Page::Games => {
@@ -1054,7 +1090,7 @@ impl Surface<'_> {
                         y,
                         388.,
                         60.,
-                        v.can_select() && v.hot == item,
+                        v.can_pick_game() && v.hot == item,
                         v.focus == item,
                         selected,
                     );
@@ -1068,11 +1104,11 @@ impl Surface<'_> {
                     by,
                     388.,
                     60.,
-                    v.can_select() && v.hot == Item::Browse,
+                    v.can_pick_game() && v.hot == Item::Browse,
                     v.focus == Item::Browse,
                     false,
                 );
-                let plus_col = if v.can_select() && (v.hot == Item::Browse || v.focus == Item::Browse)
+                let plus_col = if v.can_pick_game() && (v.hot == Item::Browse || v.focus == Item::Browse)
                 {
                     ACCENT
                 } else {
@@ -1080,7 +1116,7 @@ impl Surface<'_> {
                 };
                 self.line((44., by + 30.), (56., by + 30.), 1.65, plus_col);
                 self.line((50., by + 24.), (50., by + 36.), 1.65, plus_col);
-                if v.can_select() {
+                if v.can_pick_game() {
                     self.ic_chevron(386., by + 30., SUBTLE);
                 }
             }
@@ -1926,10 +1962,14 @@ impl Canvas {
                 }
 
                 let live = v.mode == Mode::Running && v.ping != u64::MAX;
+                let disc = v.discord_enabled();
                 let status_label = match v.mode {
                     Mode::Running if v.ping == u64::MAX => "Сервер не отвечает",
-                    Mode::Running if v.sent == 0 && v.direct == 0 => "Ожидание игры",
+                    Mode::Running if v.sent == 0 && v.direct == 0 => {
+                        if disc { "Ожидание игры · Discord" } else { "Ожидание игры" }
+                    }
                     Mode::Running if v.received == 0 && v.direct == 0 => "Ожидание трафика",
+                    Mode::Running if disc => "Подключено · Discord",
                     Mode::Running => "Подключено",
                     Mode::Checking => "Проверка маршрута…",
                     Mode::Stopping => "Отключение…",
@@ -1974,7 +2014,11 @@ impl Canvas {
                         "Маршрут активен".into(),
                         22,
                         ACCENT,
-                        format!("Запустите {}", v.game_name()),
+                        if disc {
+                            format!("Запустите {} или Discord", v.game_name())
+                        } else {
+                            format!("Запустите {}", v.game_name())
+                        },
                     ),
                     Mode::WaitingVpn => (
                         "Отключите VPN".into(),
@@ -2064,8 +2108,13 @@ impl Canvas {
                     DT_LEFT,
                 );
 
-                // Bottom Bar: Only Europe
-                self.text("Только Европа", (58, 452, 280, 58), 13, 500, TEXT, DT_LEFT);
+                // Bottom Row: Only Europe (full-width for friends; 2-col Bento Only Europe | Discord for owner)
+                if v.can_use_discord() {
+                    self.text("Только Европа", (32, 491, 156, 20), 13, 600, TEXT, DT_LEFT);
+                    self.text("Discord", (232, 491, 156, 20), 13, 600, TEXT, DT_LEFT);
+                } else {
+                    self.text("Только Европа", (58, 452, 280, 58), 13, 500, TEXT, DT_LEFT);
+                }
             }
 
             Page::Games => {
@@ -2093,16 +2142,25 @@ impl Canvas {
                     (80, by, 288, 60),
                     14,
                     500,
-                    if v.can_select() { TEXT } else { MUTE },
+                    if v.can_pick_game() { TEXT } else { MUTE },
                     DT_LEFT,
                 );
-                if !v.can_select() {
+                if !v.can_pick_game() {
                     self.text(
-                        "Отключите маршрут, чтобы сменить игру",
+                        "Подождите завершения операции",
                         (16, 504, 388, 20),
                         11,
                         500,
                         STATUS_WARN,
+                        DT_CENTER,
+                    );
+                } else if v.mode == Mode::Running && shown <= 4 {
+                    self.text(
+                        "Смена игры применяется сразу",
+                        (16, 504, 388, 20),
+                        11,
+                        400,
+                        MUTE,
                         DT_CENTER,
                     );
                 } else if shown <= 4 {
@@ -2179,7 +2237,19 @@ impl Canvas {
                 .enumerate()
                 {
                     let ry = 64 + 52 * i as i32;
-                    self.text(title, (32, ry, 308, 52), 13, 500, TEXT, DT_LEFT);
+                    if i == 3 && v.discord_enabled() && (v.prefs & 4 != 0) {
+                        self.text(title, (32, ry + 8, 308, 18), 13, 500, TEXT, DT_LEFT);
+                        self.text(
+                            "На паузе, пока включён Discord",
+                            (32, ry + 27, 308, 16),
+                            11,
+                            400,
+                            MUTE,
+                            DT_LEFT,
+                        );
+                    } else {
+                        self.text(title, (32, ry, 308, 52), 13, 500, TEXT, DT_LEFT);
+                    }
                 }
 
                 // Left telemetry card (16..204, y = 284..440)
@@ -2606,6 +2676,8 @@ impl Canvas {
             let (tx, ty, tw, th, tr) = match v.page {
                 Page::Admin => (16., 488., 388., 32., 4.),
                 Page::Settings => (16., 452., 388., 60., 8.),
+                Page::Home => (32., 192., 356., 34., 6.),
+                Page::Servers => (16., 64., 388., 60., 8.),
                 _ => (16., 64., 388., 36., 6.),
             };
             self.surface().card(tx, ty, tw, th, tr, fill, border);
@@ -2649,6 +2721,7 @@ fn native_frames_and_controls() {
     for dpi in [96, 120, 144, 192] {
         let mut v = View::new(GAME.into());
         v.is_admin = true;
+        v.allow_discord = true;
         v.profile_code = "ADM-TEST-0001".into();
         v.profile_label = "Владелец".into();
         v.ram = "5.5 МБ".into();
@@ -2680,7 +2753,7 @@ fn native_frames_and_controls() {
         v.jitter = 1;
         v.cloaked = true;
         v.redundant = true;
-        v.prefs |= 8 | 16 | 32 | 64;
+        v.prefs |= 8 | 16 | 32 | 64 | 128;
         v.anim = Anim::new(v.prefs);
         v.anim.power_t = 1.0;
         let sample = [
@@ -2761,6 +2834,9 @@ fn native_frames_and_controls() {
 
         // Friend (non-admin) Settings view: 4-tab dock, expiring-soon tag, split ChangeKey action
         v.is_admin = false;
+        v.allow_discord = false;
+        v.prefs &= !128;
+        v.anim = Anim::new(v.prefs);
         v.profile_code = "ROB-7X9K-M2Q4".into();
         v.profile_label = "Дима".into();
         v.days_left = 2;
@@ -2771,11 +2847,12 @@ fn native_frames_and_controls() {
         c.draw(&v);
         preview(&mut c, "friend-settings", dpi);
 
-        // Home with Update pill (clean idle state, no stale sparkline!)
+        // Friend Home with Update pill (verifies full-width Only Europe row, NO Discord tile!)
         v.idle();
         v.page(Page::Home);
+        assert_eq!(v.hit(300, 485), Item::Eu);
         v.update = Some(updater::ReleaseInfo {
-            version: "2.3.0".into(),
+            version: "2.4.0".into(),
             size: 720_000,
             sha256: "0".repeat(64),
             sig: "0".repeat(128),
@@ -2785,10 +2862,17 @@ fn native_frames_and_controls() {
         c.draw(&v);
         preview(&mut c, "home-update", dpi);
 
-        // Home while actively downloading & applying update
-        v.update_busy = true;
+        // Owner Settings with Discord ON (verifies quiet auto-disconnect pause subtitle!)
+        v.is_admin = true;
+        v.allow_discord = true;
+        v.profile_code = "ADM-TEST-0001".into();
+        v.profile_label = "Владелец".into();
+        v.days_left = -1;
+        v.prefs |= 4 | 128;
+        v.anim = Anim::new(v.prefs);
+        v.update = None;
+        v.page(Page::Settings);
         c.draw(&v);
-        preview(&mut c, "home-updating", dpi);
-        v.update_busy = false;
+        preview(&mut c, "owner-settings-discord", dpi);
     }
 }

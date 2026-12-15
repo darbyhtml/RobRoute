@@ -1,7 +1,9 @@
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
 pub const LOCAL: [u8; 4] = [10, 77, 246, 2];
 pub const GW: [u8; 4] = [10, 77, 246, 1];
+pub const TUNNEL_MTU: usize = 1320;
 static ACTIVE_LOCAL: AtomicU32 = AtomicU32::new(u32::from_be_bytes(LOCAL));
+static FRAG_ID: AtomicU16 = AtomicU16::new(1);
 pub fn local_ip() -> [u8; 4] {
     ACTIVE_LOCAL.load(Relaxed).to_be_bytes()
 }
@@ -18,12 +20,12 @@ pub struct Flow {
 }
 impl Flow {
     pub fn from(p: &[u8], out: bool) -> Option<Self> {
-        if p.len() < 28
-            || p[0] >> 4 != 4
-            || p.len() != u16::from_be_bytes([p[2], p[3]]) as usize
-            || p[6] & 0x3f != 0
-            || p[7] != 0
-        {
+        if p.len() < 28 || p[0] >> 4 != 4 || p[6] & 0x3f != 0 || p[7] != 0 {
+            return None;
+        }
+        let total = u16::from_be_bytes([p[2], p[3]]) as usize;
+        // Windows LSOv2 can hand outbound TCP super-packets with ip.TotalLength == 0.
+        if total != p.len() && !(out && p[9] == 6 && total == 0) {
             return None;
         }
         let n = (p[0] as usize & 15) * 4;
@@ -177,4 +179,141 @@ pub fn unreachable(orig: &[u8], code: u8) -> Option<([u8; 96], usize)> {
     p[28..total].copy_from_slice(&orig[..quote]);
     fix(&mut p[..total]);
     Some((p, total))
+}
+/// Builds an inbound ICMPv4 Fragmentation Needed (Type 3, Code 4, RFC 1191) with Next-Hop MTU
+/// so Chromium QUIC / WebRTC immediately learns the tunnel MTU (1320) without blackholing.
+pub fn frag_needed(orig: &[u8], mtu: u16) -> Option<([u8; 96], usize)> {
+    let (mut p, total) = unreachable(orig, 4)?;
+    p[26..28].copy_from_slice(&mtu.to_be_bytes());
+    fix(&mut p[..total]);
+    Some((p, total))
+}
+/// Rewrites and dispatches an outbound IPv4 TCP/UDP packet safely under `mtu` (handling Windows
+/// Ethernet LSOv2 TCP super-packets, DF=1 UDP PMTUD feedback, and DF=0 UDP IPv4 fragmentation).
+/// Returns `(sent_packets, dropped_packets)`.
+pub fn dispatch_outbound(
+    p: &mut [u8],
+    local: [u8; 4],
+    mtu: usize,
+    mut send_tun: impl FnMut(&mut [u8]) -> bool,
+    mut send_icmp: impl FnMut(&[u8]),
+) -> (u64, u64) {
+    let total = u16::from_be_bytes([p[2], p[3]]) as usize;
+    if p.len() <= mtu && total == p.len() {
+        if p[4] == 0 && p[5] == 0 {
+            let mut id = FRAG_ID.fetch_add(1, Relaxed);
+            if id == 0 {
+                id = FRAG_ID.fetch_add(1, Relaxed).max(1);
+            }
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+        }
+        rewrite(p, true, local);
+        return if send_tun(p) { (1, 0) } else { (0, 1) };
+    }
+    let ihl = (p[0] as usize & 15) * 4;
+    if p[9] == 6 {
+        let thl = (p[ihl + 12] >> 4) as usize * 4;
+        let hdr = ihl + thl;
+        if hdr >= p.len() || hdr >= mtu || mtu > 1500 {
+            let plen = p.len();
+            p[2..4].copy_from_slice(&(plen as u16).to_be_bytes());
+            if p[4] == 0 && p[5] == 0 {
+            let mut id = FRAG_ID.fetch_add(1, Relaxed);
+            if id == 0 {
+                id = FRAG_ID.fetch_add(1, Relaxed).max(1);
+            }
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+        }
+        rewrite(p, true, local);
+            return if send_tun(p) { (1, 0) } else { (0, 1) };
+        }
+        let max_chunk = mtu - hdr;
+        let base_seq = u32::from_be_bytes([p[ihl + 4], p[ihl + 5], p[ihl + 6], p[ihl + 7]]);
+        let base_id = u16::from_be_bytes([p[4], p[5]]);
+        let orig_flags = p[ihl + 13];
+        let payload = &p[hdr..];
+        let mut seg = [0u8; 1500];
+        let mut sent = 0u64;
+        let mut dropped = 0u64;
+        let mut offset = 0usize;
+        let mut idx = 0u16;
+        while offset < payload.len() {
+            let end = (offset + max_chunk).min(payload.len());
+            let clen = end - offset;
+            let slen = hdr + clen;
+            seg[..hdr].copy_from_slice(&p[..hdr]);
+            seg[hdr..slen].copy_from_slice(&payload[offset..end]);
+            seg[2..4].copy_from_slice(&(slen as u16).to_be_bytes());
+            seg[4..6].copy_from_slice(&base_id.wrapping_add(idx).to_be_bytes());
+            seg[ihl + 4..ihl + 8]
+                .copy_from_slice(&base_seq.wrapping_add(offset as u32).to_be_bytes());
+            let mut flags = orig_flags;
+            if idx > 0 {
+                flags &= !0x82; // clear CWR & SYN on non-first segments
+            }
+            if end < payload.len() {
+                flags &= !0x09; // clear FIN & PSH on non-final segments
+            }
+            seg[ihl + 13] = flags;
+            rewrite(&mut seg[..slen], true, local);
+            if send_tun(&mut seg[..slen]) {
+                sent += 1;
+            } else {
+                dropped += 1;
+            }
+            offset = end;
+            idx = idx.wrapping_add(1);
+        }
+        return (sent, dropped);
+    }
+    if p[9] == 17 && p.len() > mtu {
+        if p[6] & 0x40 != 0 {
+            if let Some((reply, rlen)) = frag_needed(p, mtu as u16) {
+                send_icmp(&reply[..rlen]);
+            }
+            return (0, 0);
+        }
+        if mtu <= ihl + 8 || mtu > 1500 {
+            return (0, 1);
+        }
+        if p[4] == 0 && p[5] == 0 {
+            let mut id = FRAG_ID.fetch_add(1, Relaxed);
+            if id == 0 {
+                id = FRAG_ID.fetch_add(1, Relaxed).max(1);
+            }
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+        }
+        rewrite(p, true, local);
+        let max_frag = (mtu - ihl) & !7;
+        let data = &p[ihl..];
+        let mut seg = [0u8; 1500];
+        let mut sent = 0u64;
+        let mut dropped = 0u64;
+        let mut off = 0usize;
+        while off < data.len() {
+            let end = (off + max_frag).min(data.len());
+            let clen = end - off;
+            let slen = ihl + clen;
+            seg[..ihl].copy_from_slice(&p[..ihl]);
+            seg[ihl..slen].copy_from_slice(&data[off..end]);
+            seg[2..4].copy_from_slice(&(slen as u16).to_be_bytes());
+            let mut flags_off = (off / 8) as u16;
+            if end < data.len() {
+                flags_off |= 0x2000; // More Fragments
+            }
+            seg[6..8].copy_from_slice(&flags_off.to_be_bytes());
+            seg[10..12].fill(0);
+            let ip_chk = sum(&seg[..ihl], 0);
+            seg[10..12].copy_from_slice(&ip_chk.to_be_bytes());
+            if send_tun(&mut seg[..slen]) {
+                sent += 1;
+            } else {
+                dropped += 1;
+            }
+            off = end;
+        }
+        return (sent, dropped);
+    }
+    rewrite(p, true, local);
+    if send_tun(p) { (1, 0) } else { (0, 1) }
 }

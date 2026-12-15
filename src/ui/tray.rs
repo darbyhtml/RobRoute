@@ -15,6 +15,7 @@ const IDM_EU: u32 = 1004;
 const IDM_CLOAK: u32 = 1005;
 const IDM_AUTOCONN: u32 = 1006;
 const IDM_REDUND: u32 = 1007;
+const IDM_DISCORD: u32 = 1008;
 const IDM_GAME_BASE: u32 = 1100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +32,7 @@ pub(super) enum TrayCmd {
     ToggleEu,
     ToggleCloak,
     ToggleRedund,
+    ToggleDiscord,
     ToggleAutoConn,
     SelectGame(usize),
     Exit,
@@ -225,12 +227,15 @@ pub(super) fn tooltip_for(v: &View) -> String {
         Mode::Error => format!("RobRoute: {}", v.status),
         Mode::Running => {
             let show_ping = v.prefs & 1 != 0 && v.ping > 0 && v.ping != u64::MAX;
+            let disc = v.discord_enabled();
             let base = if v.ping == u64::MAX {
                 "Сервер не отвечает"
             } else if v.sent == 0 && v.direct == 0 {
-                "Ожидание игры"
+                if disc { "Ожидание игры · Discord" } else { "Ожидание игры" }
             } else if v.received == 0 && v.direct == 0 {
                 "Ожидание трафика"
+            } else if disc {
+                "Подключено · Discord"
             } else {
                 "Подключено"
             };
@@ -362,7 +367,9 @@ pub(super) fn show_menu(
     activated: bool,
     mode: Mode,
     prefs: u32,
-    can_select: bool,
+    can_pick_game: bool,
+    allow_discord: bool,
+    update_busy: bool,
     active_game: &Path,
     games_list: &[PathBuf],
 ) -> Option<TrayCmd> {
@@ -386,7 +393,7 @@ pub(super) fn show_menu(
             Mode::Checking => ("Отменить", MF_STRING),
             Mode::Stopping => ("Отключение…", MF_STRING | MF_GRAYED),
         };
-        if !activated {
+        if !activated || update_busy {
             toggle_flags |= MF_GRAYED;
         }
         AppendMenuW(
@@ -401,7 +408,7 @@ pub(super) fn show_menu(
             for (i, g) in games_list.iter().take(5).enumerate() {
                 let checked = g.as_os_str().eq_ignore_ascii_case(active_game.as_os_str());
                 let mut flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-                if !can_select || !activated {
+                if !can_pick_game || !activated {
                     flags |= MF_GRAYED;
                 }
                 let name = games::display_name(g);
@@ -425,6 +432,14 @@ pub(super) fn show_menu(
             IDM_EU as usize,
             wide("Только Европа").as_ptr(),
         );
+        if allow_discord {
+            AppendMenuW(
+                menu,
+                chk(128),
+                IDM_DISCORD as usize,
+                wide("Discord").as_ptr(),
+            );
+        }
         AppendMenuW(
             menu,
             chk(16),
@@ -444,7 +459,12 @@ pub(super) fn show_menu(
             wide("Подключать при запуске игры").as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, IDM_EXIT as usize, wide("Закрыть").as_ptr());
+        let exit_flags = if update_busy {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(menu, exit_flags, IDM_EXIT as usize, wide("Закрыть").as_ptr());
 
         let mut pt = POINT::default();
         GetCursorPos(&mut pt);
@@ -467,6 +487,7 @@ pub(super) fn show_menu(
             IDM_EU => Some(TrayCmd::ToggleEu),
             IDM_CLOAK => Some(TrayCmd::ToggleCloak),
             IDM_REDUND => Some(TrayCmd::ToggleRedund),
+            IDM_DISCORD => Some(TrayCmd::ToggleDiscord),
             IDM_AUTOCONN => Some(TrayCmd::ToggleAutoConn),
             IDM_EXIT => Some(TrayCmd::Exit),
             c if (IDM_GAME_BASE..IDM_GAME_BASE + 5).contains(&c) => {

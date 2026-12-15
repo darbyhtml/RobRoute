@@ -1,16 +1,115 @@
 use crate::packet::Flow;
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+use std::{
+    env,
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    ptr::null_mut,
+};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, INVALID_HANDLE_VALUE},
     NetworkManagement::IpHelper::*,
     System::{
+        Com::CoTaskMemFree,
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
         Threading::*,
     },
+    UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchKind {
+    None,
+    Game,
+    Discord,
+}
+
+fn local_app_data() -> Option<PathBuf> {
+    let mut ptr = null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut ptr) };
+    if !ptr.is_null() {
+        let res = if hr == 0 {
+            let mut len = 0usize;
+            unsafe {
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                Some(PathBuf::from(OsString::from_wide(
+                    std::slice::from_raw_parts(ptr, len),
+                )))
+            }
+        } else {
+            None
+        };
+        unsafe {
+            CoTaskMemFree(ptr.cast());
+        }
+        if res.is_some() {
+            return res;
+        }
+    }
+    env::var_os("LOCALAPPDATA").map(PathBuf::from)
+}
+
+/// Normalized lowercase directory prefixes (with trailing `\`) for Discord & Vesktop installs.
+/// Matches auto-updating `app-1.0.xxxx\Discord.exe` and `Update.exe` without matching `DiscordEvil\`.
+pub fn discord_dirs() -> Vec<String> {
+    let Some(base_raw) = local_app_data() else {
+        return Vec::new();
+    };
+    let canon = base_raw.canonicalize().unwrap_or(base_raw);
+    let s = canon.to_string_lossy();
+    let base = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\').to_lowercase();
+    [
+        format!(r"{base}\discord\"),
+        format!(r"{base}\discordptb\"),
+        format!(r"{base}\discordcanary\"),
+        format!(r"{base}\vesktop\"),
+        format!(r"{base}\programs\vesktop\"),
+    ]
+    .into_iter()
+    .collect()
+}
+
+pub(crate) fn is_discord_image(img_path: &str, dirs: &[String]) -> bool {
+    if dirs.is_empty() {
+        return false;
+    }
+    let clean = img_path.strip_prefix(r"\\?\").unwrap_or(img_path).to_lowercase();
+    if !dirs.iter().any(|d| clean.starts_with(d)) {
+        return false;
+    }
+    let fname = clean.rsplit('\\').next().unwrap_or("");
+    matches!(
+        fname,
+        "discord.exe"
+            | "discordptb.exe"
+            | "discordcanary.exe"
+            | "vesktop.exe"
+            | "update.exe"
+            | "updater_bootstrap.exe"
+            | "updater_launcher.exe"
+    )
+}
+
+pub fn classify(pid: u32, game: Option<&Path>, discord_dirs: &[String]) -> MatchKind {
+    if pid == 0 {
+        return MatchKind::None;
+    }
+    let Some(img) = image(pid) else {
+        return MatchKind::None;
+    };
+    if game.is_some_and(|g| img.eq_ignore_ascii_case(g.as_os_str())) {
+        return MatchKind::Game;
+    }
+    if !discord_dirs.is_empty() && is_discord_image(&img.to_string_lossy(), discord_dirs) {
+        return MatchKind::Discord;
+    }
+    MatchKind::None
+}
 
 pub fn image(pid: u32) -> Option<OsString> {
     let mut path = [0u16; 2048];

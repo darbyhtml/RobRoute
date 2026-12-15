@@ -158,6 +158,7 @@ enum Item {
     Eu,
     Cloak,
     Redund,
+    Discord,
     Bench,
     ServerAuto,
     ServerPick(usize),
@@ -203,7 +204,7 @@ enum AdminPendingConfirm {
 /// Demand-driven 60 FPS animation state. Timer #2 runs ONLY while needs_tick() is true!
 #[derive(Clone, PartialEq)]
 struct Anim {
-    toggle: [f32; 7],
+    toggle: [f32; 8],
     power_t: f32,
     spin: f32,
     caret_on: bool,
@@ -225,8 +226,8 @@ fn dock_index_for(page: Page) -> Option<usize> {
 }
 impl Anim {
     fn new(prefs: u32) -> Self {
-        let bits = [1u32, 2, 32, 4, 8, 16, 64];
-        let mut toggle = [0f32; 7];
+        let bits = [1u32, 2, 32, 4, 8, 16, 64, 128];
+        let mut toggle = [0f32; 8];
         for (i, &b) in bits.iter().enumerate() {
             toggle[i] = if prefs & b != 0 { 1.0 } else { 0.0 };
         }
@@ -256,7 +257,7 @@ impl Anim {
         ping_servers_busy: bool,
         admin_busy: bool,
     ) -> bool {
-        let bits = [1u32, 2, 32, 4, 8, 16, 64];
+        let bits = [1u32, 2, 32, 4, 8, 16, 64, 128];
         for (i, &b) in bits.iter().enumerate() {
             let target = if prefs & b != 0 { 1.0 } else { 0.0 };
             if (self.toggle[i] - target).abs() > 0.005 {
@@ -298,7 +299,7 @@ impl Anim {
         self.last_step = now;
         let mut changed = false;
 
-        let bits = [1u32, 2, 32, 4, 8, 16, 64];
+        let bits = [1u32, 2, 32, 4, 8, 16, 64, 128];
         let step_tog = dt / 0.15;
         for (i, &b) in bits.iter().enumerate() {
             let target = if prefs & b != 0 { 1.0 } else { 0.0 };
@@ -373,6 +374,7 @@ struct View {
     cloaked: bool,
     redundant: bool,
     is_admin: bool,
+    allow_discord: bool,
     profile_code: String,
     profile_label: String,
     days_left: i64,
@@ -490,6 +492,7 @@ impl View {
             cloaked: false,
             redundant: false,
             is_admin: false,
+            allow_discord: false,
             profile_code: String::new(),
             profile_label: String::new(),
             days_left: -1,
@@ -544,6 +547,15 @@ impl View {
     }
     fn can_select(&self) -> bool {
         matches!(self.mode, Mode::Idle | Mode::Error)
+    }
+    fn can_pick_game(&self) -> bool {
+        self.can_select() || (self.mode == Mode::Running && !self.update_busy)
+    }
+    fn can_use_discord(&self) -> bool {
+        self.is_admin && self.allow_discord
+    }
+    fn discord_enabled(&self) -> bool {
+        self.can_use_discord() && (self.prefs & 128 != 0)
     }
     fn power_enabled(&self) -> bool {
         !self.update_busy
@@ -656,11 +668,16 @@ impl View {
                 if self.power_enabled() {
                     v.push(Power);
                 }
-                if self.can_select() {
+                if self.can_pick_game() {
                     v.push(Game);
+                }
+                if self.can_select() {
                     v.push(HomeServer);
                 }
                 v.extend([Cloak, Redund, Eu]);
+                if self.can_use_discord() {
+                    v.push(Discord);
+                }
                 v
             }
             Page::Settings => {
@@ -735,7 +752,7 @@ impl View {
             }
             Page::Games => {
                 let mut v = vec![];
-                if self.can_select() {
+                if self.can_pick_game() {
                     let shown = self.games.len().min(5);
                     v.extend((0..shown).map(GamePick));
                     v.push(Browse);
@@ -784,11 +801,13 @@ impl View {
                 UpdateBanner
             }
             (296..=392, 90..=146) if self.page == Page::Home && self.power_enabled() => Power,
-            (16..=204, 252..=340) if self.page == Page::Home && self.can_select() => Game,
+            (16..=204, 252..=340) if self.page == Page::Home && self.can_pick_game() => Game,
             (216..=404, 252..=340) if self.page == Page::Home && self.can_select() => HomeServer,
             (16..=204, 352..=440) if self.page == Page::Home => Cloak,
             (216..=404, 352..=440) if self.page == Page::Home => Redund,
-            (16..=404, 452..=510) if self.page == Page::Home => Eu,
+            (16..=204, 452..=520) if self.page == Page::Home && self.can_use_discord() => Eu,
+            (216..=404, 452..=520) if self.page == Page::Home && self.can_use_discord() => Discord,
+            (16..=404, 452..=510) if self.page == Page::Home && !self.can_use_discord() => Eu,
             // Settings page (4x52px behavior rows + telemetry/profile + action)
             (16..=404, 64..=115) if self.page == Page::Settings => Ping,
             (16..=404, 116..=167) if self.page == Page::Settings => Mini,
@@ -879,7 +898,7 @@ impl View {
                 }
             }
             // Games page
-            (16..=404, 64..=484) if self.page == Page::Games && self.can_select() => {
+            (16..=404, 64..=484) if self.page == Page::Games && self.can_pick_game() => {
                 let shown = self.games.len().min(5);
                 let by = self.games_browse_y();
                 if y >= by && y <= by + 60 {
@@ -910,12 +929,15 @@ impl View {
             .unwrap_or(t[if back { n - 1 } else { 0 }]);
     }
     fn update_status(&mut self) {
+        let disc = self.discord_enabled();
         let text = if self.ping == u64::MAX {
             "Сервер не отвечает"
         } else if self.sent == 0 && self.direct == 0 {
-            "Ожидание игры"
+            if disc { "Ожидание игры · Discord" } else { "Ожидание игры" }
         } else if self.received == 0 && self.direct == 0 {
             "Ожидание трафика"
+        } else if disc {
+            "Подключено · Discord"
         } else {
             "Подключено"
         };
@@ -944,7 +966,7 @@ fn load_prefs() -> u32 {
             &mut 4,
         )
     };
-    if err == 0 { value & 127 } else { 5 }
+    if err == 0 { value & 255 } else { 5 }
 }
 fn save_prefs(value: u32) -> bool {
     unsafe {
@@ -1063,15 +1085,20 @@ fn connect(
     eu_only: bool,
     prefer_cloak: bool,
     redundancy: bool,
+    discord: bool,
     cancel: Arc<AtomicBool>,
 ) -> Result<Ready, &'static str> {
     if cancel.load(Relaxed) {
         return Err("Отменено");
     }
-    let app = validated(path).map_err(|e| {
-        identity::log_error("validated", &e);
-        "Выбери доступный .exe игры"
-    })?;
+    let app = match validated(path) {
+        Ok(p) => Some(p),
+        Err(_) if discord => None,
+        Err(e) => {
+            identity::log_error("validated", &e);
+            return Err("Выбери доступный .exe игры");
+        }
+    };
     let target_srv = if selected != "auto" {
         list.iter()
             .find(|s| s.id.eq_ignore_ascii_case(&selected))
@@ -1118,7 +1145,9 @@ fn connect(
     }
     let st = Arc::new(route::Route::default());
     st.eu_only.store(eu_only, Relaxed);
-    st.is_rob_run.store(games::is_rob_run(&app), Relaxed);
+    st.is_rob_run
+        .store(app.as_deref().is_some_and(games::is_rob_run), Relaxed);
+    st.set_discord(discord);
     let mut auto_cloaked = false;
     let want_cloak = (prefer_cloak || redundancy) && srv.cloak_psk.is_some();
     let wg = {
@@ -1442,6 +1471,7 @@ impl App {
         let eu_only = self.v.prefs & 8 != 0;
         let prefer_cloak = self.v.prefs & 16 != 0;
         let redundancy = self.v.prefs & 64 != 0;
+        let discord = self.v.discord_enabled();
         thread::spawn(move || {
             let _ = tx.send(connect(
                 path,
@@ -1450,6 +1480,7 @@ impl App {
                 eu_only,
                 prefer_cloak,
                 redundancy,
+                discord,
                 cancel,
             ));
             wake_ui();
@@ -1525,6 +1556,9 @@ impl App {
         });
     }
     fn toggle_pref_bit(&mut self, bit: u32) {
+        if bit == 128 && !self.v.can_use_discord() {
+            return;
+        }
         let flags = self.v.prefs ^ bit;
         if save_prefs(flags) {
             self.v.prefs = flags;
@@ -1532,6 +1566,20 @@ impl App {
                 && let Some(s) = self.session.as_ref()
             {
                 s.st.eu_only.store(flags & 8 != 0, Relaxed);
+            }
+            if bit == 128 {
+                let on = flags & 128 != 0;
+                if let Some(s) = self.session.as_mut() {
+                    s.st.set_discord(on);
+                    if !on {
+                        // Calm 12s grace window before game-exit auto-disconnect can trigger
+                        s.last = Instant::now();
+                    }
+                } else if on {
+                    self.v
+                        .anim
+                        .flash_toast("Включите маршрут для работы Discord", false);
+                }
             }
             if bit == 16 && self.session.is_some() {
                 self.v
@@ -1676,6 +1724,7 @@ impl App {
                     self.v.sent,
                     self.v.received,
                     self.v.rescued,
+                    self.v.can_use_discord().then(|| self.v.discord_enabled()),
                 );
                 return Action::CopyText(report, "Диагностика скопирована".into());
             }
@@ -1686,6 +1735,8 @@ impl App {
                 self.profile = Option::None;
                 self.v.profile_code.clear();
                 self.v.profile_label.clear();
+                self.v.allow_discord = false;
+                self.v.prefs &= !128;
                 self.v.days_left = -1;
                 self.v.code_input.clear();
                 self.v.activate_err.clear();
@@ -1821,16 +1872,29 @@ impl App {
             Cloak => self.toggle_pref_bit(16),
             AutoConn => self.toggle_pref_bit(32),
             Redund => self.toggle_pref_bit(64),
+            Discord => self.toggle_pref_bit(128),
             None => (),
         }
         Action::None
     }
     fn select(&mut self, path: PathBuf) {
+        let gname = games::display_name(&path);
         self.v.games = games::remember(&path);
-        self.v.path = path;
+        self.v.path = path.clone();
         self.auto_seen_game = false;
-        self.v.idle();
-        self.v.page(Page::Home);
+        if let Some(s) = self.session.as_mut() {
+            let valid_app = validated(path).ok();
+            let is_rr = valid_app.as_deref().is_some_and(games::is_rob_run);
+            s.st.set_game(valid_app, is_rr);
+            s.last = Instant::now();
+            self.open_home();
+            self.v.anim.flash_toast(format!("Игра: {gname}"), false);
+        } else {
+            if self.v.can_select() {
+                self.v.idle();
+            }
+            self.open_home();
+        }
         self.canvas.select_icon(&self.v);
         self.canvas.refresh_game_icons(&self.v);
     }
@@ -1932,6 +1996,13 @@ impl App {
                     self.sync_rx = None;
                     self.v.profile_label = p.label.clone();
                     self.v.profile_code = p.code.clone();
+                    self.v.allow_discord = p.allow_discord;
+                    if !self.v.can_use_discord() {
+                        self.v.prefs &= !128;
+                        if let Some(s) = self.session.as_ref() {
+                            s.st.set_discord(false);
+                        }
+                    }
                     self.v.days_left = days_left;
                     self.profile = Some(p);
                     self.v.servers = servers::load_all();
@@ -1972,6 +2043,8 @@ impl App {
                     self.profile = None;
                     self.v.profile_code.clear();
                     self.v.profile_label.clear();
+                    self.v.allow_discord = false;
+                    self.v.prefs &= !128;
                     self.v.days_left = -1;
                     self.v.idle();
                     self.v.activate_err = reason.clone();
@@ -1994,6 +2067,10 @@ impl App {
                     self.v.activate_err.clear();
                     self.v.profile_code = prof.code.clone();
                     self.v.profile_label = prof.label.clone();
+                    self.v.allow_discord = prof.allow_discord;
+                    if !self.v.can_use_discord() {
+                        self.v.prefs &= !128;
+                    }
                     self.v.days_left = profile::days_left(prof.expires_at);
                     self.profile = Some(prof.clone());
                     self.v.servers = servers::load_all();
@@ -2197,9 +2274,14 @@ impl App {
                         } else {
                             ""
                         };
+                        let disc_tag = if self.v.discord_enabled() {
+                            " · Discord"
+                        } else {
+                            ""
+                        };
                         self.push_toast(
                             "RobRoute подключён",
-                            format!("{}{extra}", server.name),
+                            format!("{}{extra}{disc_tag}", server.name),
                             false,
                         );
                     }
@@ -2340,7 +2422,7 @@ impl App {
                     s.notified_down = false;
                     s.down_since = None;
                 }
-                if self.v.prefs & 4 != 0 {
+                if self.v.prefs & 4 != 0 && !self.v.discord_enabled() {
                     let activity = self.v.sent.saturating_add(self.v.direct);
                     if activity != s.last_sent
                         || (activity > 0
@@ -3072,12 +3154,23 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
-                        let (activated, mode, prefs, can_sel, active_game, games_list) = app(|a| {
+                        let (
+                            activated,
+                            mode,
+                            prefs,
+                            can_pick,
+                            allow_disc,
+                            upd_busy,
+                            active_game,
+                            games_list,
+                        ) = app(|a| {
                             (
                                 a.v.page != Page::Activate,
                                 a.v.mode,
                                 a.v.prefs,
-                                a.v.can_select() && a.v.page != Page::Activate,
+                                a.v.can_pick_game() && a.v.page != Page::Activate,
+                                a.v.can_use_discord(),
+                                a.v.update_busy,
                                 a.v.path.clone(),
                                 a.v.games.clone(),
                             )
@@ -3088,7 +3181,9 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                             activated,
                             mode,
                             prefs,
-                            can_sel,
+                            can_pick,
+                            allow_disc,
+                            upd_busy,
                             &active_game,
                             &games_list,
                         ) {
@@ -3113,13 +3208,17 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                                     app(|a| a.toggle_pref_bit(64));
                                     Action::None
                                 }
+                                tray::TrayCmd::ToggleDiscord => {
+                                    app(|a| a.toggle_pref_bit(128));
+                                    Action::None
+                                }
                                 tray::TrayCmd::ToggleAutoConn => {
                                     app(|a| a.toggle_pref_bit(32));
                                     Action::None
                                 }
                                 tray::TrayCmd::SelectGame(idx) => {
                                     app(|a| {
-                                        if a.v.can_select()
+                                        if a.v.can_pick_game()
                                             && let Some(p) = a.v.games.get(idx).cloned()
                                         {
                                             a.select(p);
@@ -3194,9 +3293,13 @@ pub fn show(path: PathBuf, play: bool, skip_existing: bool) -> io::Result<()> {
         }
         let loaded_profile = profile::load();
         let mut v = View::new(path);
-        v.prefs = load_prefs();
-        v.anim = Anim::new(v.prefs);
         v.is_admin = profile::has_admin_token();
+        v.allow_discord = loaded_profile.as_ref().is_some_and(|p| p.allow_discord);
+        v.prefs = load_prefs();
+        if !v.can_use_discord() {
+            v.prefs &= !128;
+        }
+        v.anim = Anim::new(v.prefs);
         v.selected_server = servers::load_selected();
         if let Some(srv) = v
             .servers
@@ -3311,6 +3414,7 @@ pub fn show(path: PathBuf, play: bool, skip_existing: bool) -> io::Result<()> {
 fn routing_locked_while_busy() {
     let mut v = View::new(PathBuf::from(GAME));
     v.is_admin = true;
+    v.allow_discord = true;
     assert!(v.rob());
     v.tab(false);
     assert_eq!(v.focus, Item::Power);
@@ -3322,8 +3426,12 @@ fn routing_locked_while_busy() {
         Mode::Stopping,
     ] {
         v.mode = mode;
-        assert!(!v.targets().contains(&Item::Game));
-        assert_eq!(v.hit(110, 300), Item::None);
+        // Live game hot-swap is enabled during Running, locked during transitions
+        assert_eq!(v.targets().contains(&Item::Game), mode == Mode::Running);
+        assert_eq!(
+            v.hit(110, 300),
+            if mode == Mode::Running { Item::Game } else { Item::None }
+        );
         assert_eq!(v.hit(300, 300), Item::None);
         assert_eq!(
             v.targets().contains(&Item::Power),
@@ -3332,13 +3440,25 @@ fn routing_locked_while_busy() {
                 Mode::Checking | Mode::Running | Mode::WaitingVpn | Mode::Reconnecting
             )
         );
-        // Bento toggles and bottom dock stay accessible while running
+        // Bento toggles and bottom dock stay accessible while running; Row 3 splits for owner
         assert_eq!(v.hit(110, 400), Item::Cloak);
         assert_eq!(v.hit(300, 400), Item::Redund);
-        assert_eq!(v.hit(210, 485), Item::Eu);
+        assert_eq!(v.hit(110, 485), Item::Eu);
+        assert_eq!(v.hit(210, 485), Item::None);
+        assert_eq!(v.hit(300, 485), Item::Discord);
         assert_eq!(v.hit(280, 560), Item::Dock(3));
         assert_eq!(v.hit(360, 560), Item::Dock(4));
     }
+    // Non-admin friend NEVER sees Discord tile and gets full-width Eu row
+    v.is_admin = false;
+    v.allow_discord = false;
+    v.idle();
+    assert!(!v.targets().contains(&Item::Discord));
+    assert_eq!(v.hit(210, 485), Item::Eu);
+    assert_eq!(v.hit(300, 485), Item::Eu);
+
+    v.is_admin = true;
+    v.allow_discord = true;
     v.idle();
     assert!(v.targets().contains(&Item::Game));
     assert_eq!(v.hit(340, 120), Item::Power);

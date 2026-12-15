@@ -29,6 +29,8 @@
 #define DUP_MAX_WG 512
 #define DUP_RING 2048
 #define DUP_DELAY_MS 2
+#define DUP_BURST 64
+#define DUP_REFILL_MS 2 /* ~500 dup pkts/sec cap per client so upload ACK storms cannot starve DUP_RING */
 #define MAX_EVENTS 64
 #define BATCH_MAX 64
 
@@ -367,6 +369,8 @@ struct client_slot {
     int want_dup;
     uint32_t tx_seq;
     uint64_t last_seen;
+    uint64_t dup_last_ms;
+    int dup_tokens;
     struct dedup rx_dedup;
 };
 
@@ -514,6 +518,8 @@ static int find_or_alloc_client(int epfd, const struct sockaddr_in *from, int wg
     slots[idx].want_dup = 0;
     slots[idx].tx_seq = (uint32_t)prng_next();
     slots[idx].last_seen = now;
+    slots[idx].dup_last_ms = now;
+    slots[idx].dup_tokens = DUP_BURST;
     dedup_reset(&slots[idx].rx_dedup);
     hash_rebuild();
     return idx;
@@ -635,7 +641,22 @@ int main(int argc, char **argv) {
                     (void)sendto(ext_fd, out, wlen, 0,
                                  (struct sockaddr *)&slots[idx].ext_addr, sizeof(slots[idx].ext_addr));
                     int is_handshake = ((size_t)n <= 160u && buf[0] >= 1u && buf[0] <= 3u);
-                    if ((is_handshake || slots[idx].want_dup) && (size_t)n <= DUP_MAX_WG) {
+                    int allow_dup = is_handshake;
+                    if (!allow_dup && slots[idx].want_dup && (size_t)n <= DUP_MAX_WG) {
+                        if (now > slots[idx].dup_last_ms) {
+                            uint64_t add = (now - slots[idx].dup_last_ms) / DUP_REFILL_MS;
+                            if (add > 0) {
+                                int t = slots[idx].dup_tokens + (int)(add > DUP_BURST ? DUP_BURST : add);
+                                slots[idx].dup_tokens = (t > DUP_BURST) ? DUP_BURST : t;
+                                slots[idx].dup_last_ms = now;
+                            }
+                        }
+                        if (slots[idx].dup_tokens > 0) {
+                            slots[idx].dup_tokens--;
+                            allow_dup = 1;
+                        }
+                    }
+                    if (allow_dup && (size_t)n <= DUP_MAX_WG) {
                         size_t wlen2 = wrap_packet_v4(enc_key, mac_key, buf, (size_t)n, seq, out);
                         if (wlen2 <= sizeof(dup_q[0].data)) {
                             if (dup_count == DUP_RING) {
