@@ -106,7 +106,6 @@ fn main() {
     println!("cargo:rustc-env=RR_SERVER_PUB={}", load_cfg("server.pub"));
     println!("cargo:rustc-env=RR_API_PIN={}", load_cfg("api.pin"));
     println!("cargo:rustc-env=RR_RELEASE_PUB={}", load_cfg("release.pub"));
-    println!("cargo:rustc-env=RR_OWNER_PUB={}", load_cfg("owner.pub"));
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("RobRoute.ico"), icon()).unwrap();
     let ver = env!("CARGO_PKG_VERSION");

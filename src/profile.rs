@@ -26,7 +26,6 @@ use windows_sys::Win32::{
 const API_HOST: &str = env!("RR_SERVER_IP");
 const API_PORT: u16 = 443;
 const API_CERT_PINS: &str = env!("RR_API_PIN");
-const OWNER_PUBKEY: &str = env!("RR_OWNER_PUB");
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Profile {
@@ -630,11 +629,8 @@ pub fn load() -> Option<Profile> {
         && let Ok(text) = std::str::from_utf8(&plain)
         && let Some(mut p) = deserialize(text)
     {
-        // Seamless v1->v2 HWID migration for the owner's laptop or exact HWID match.
-        let is_owner_key = identity::public_key_b64()
-            .is_ok_and(|k| !OWNER_PUBKEY.is_empty() && k == OWNER_PUBKEY);
         if p.hwid != my_hwid {
-            if is_owner_key && p.code == "OWNER-LAPTOP" {
+            if has_admin_token() {
                 p.hwid = my_hwid;
                 let _ = save(&p);
             } else {
@@ -646,21 +642,6 @@ pub fn load() -> Option<Profile> {
         }
         packet::set_local_ip(p.tunnel_ip);
         return Some(p);
-    }
-    if let Ok(pub_b64) = identity::public_key_b64()
-        && !OWNER_PUBKEY.is_empty()
-        && pub_b64 == OWNER_PUBKEY
-    {
-        let owner = Profile {
-            code: "OWNER-LAPTOP".into(),
-            label: "Владелец".into(),
-            tunnel_ip: packet::LOCAL,
-            hwid: my_hwid,
-            expires_at: 0,
-            cloak_psk: None,
-        };
-        let _ = save(&owner);
-        return Some(owner);
     }
     None
 }
@@ -774,9 +755,17 @@ pub fn sync_profile(current: &Profile) -> SyncResult {
         "{{\"code\":\"{}\",\"hwid\":\"{}\",\"pubkey\":\"{}\"}}",
         current.code, current.hwid, pubkey
     );
-    let Ok((status, resp)) =
-        https_request("POST", "/api/sync", Some(payload.as_bytes()), 32768, 7000)
-    else {
+    let extra = admin_token()
+        .map(|secret| sign_admin_headers("POST", "/api/sync", &payload, &secret))
+        .unwrap_or_default();
+    let Ok((status, resp)) = https_request_headers(
+        "POST",
+        "/api/sync",
+        &extra,
+        Some(payload.as_bytes()),
+        32768,
+        7000,
+    ) else {
         return SyncResult::Offline;
     };
     let text = String::from_utf8_lossy(&resp);
@@ -827,17 +816,21 @@ pub fn has_admin_token() -> bool {
     admin_token().is_some()
 }
 
-fn admin_post(path: &str, body: &str) -> Result<String, String> {
-    let secret = admin_token().ok_or("Нет ключа администратора")?;
+fn sign_admin_headers(method: &str, path: &str, body: &str, secret: &[u8]) -> String {
     let ts = now_unix().to_string();
     let mut n_bytes = [0u8; 16];
     OsRng.fill_bytes(&mut n_bytes);
     let nonce = hex_lower(&n_bytes);
     let body_hash = hex_lower(&Sha256::digest(body.as_bytes()));
-    let canonical = format!("POST|{path}|{ts}|{nonce}|{body_hash}");
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
+    let canonical = format!("{method}|{path}|{ts}|{nonce}|{body_hash}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
     let sig = hex_lower(hmac::sign(&key, canonical.as_bytes()).as_ref());
-    let headers = format!("X-RR-Ts: {ts}\r\nX-RR-Nonce: {nonce}\r\nX-RR-Sig: {sig}\r\n");
+    format!("X-RR-Ts: {ts}\r\nX-RR-Nonce: {nonce}\r\nX-RR-Sig: {sig}\r\n")
+}
+
+fn admin_post(path: &str, body: &str) -> Result<String, String> {
+    let secret = admin_token().ok_or("Нет ключа администратора")?;
+    let headers = sign_admin_headers("POST", path, body, &secret);
     let (status, resp) =
         https_request_headers("POST", path, &headers, Some(body.as_bytes()), 131072, 10000)
             .map_err(|e| format!("{e}"))?;

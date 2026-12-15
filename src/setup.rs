@@ -1,4 +1,4 @@
-//! Single-file native Windows 11 installer & uninstaller for RobRoute 2.1.
+//! Single-file native Windows 10/11 installer & uninstaller for RobRoute 2.2.
 //! Extracts RobRoute.exe, verified WinDivert.dll + WinDivert64.sys, and licenses into
 //! %LOCALAPPDATA%\Programs\RobRoute, creates Desktop & Start Menu shortcuts via native Win32 COM
 //! (zero hidden PowerShell), and registers Windows Uninstall entry.
@@ -339,12 +339,10 @@ fn do_uninstall() {
         RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINST_KEY).as_ptr());
     }
     if let Ok(dir) = install_dir() {
-        let cmd = format!(
-            "ping 127.0.0.1 -n 4 > nul & rmdir /S /Q \"{}\"",
-            dir.display()
-        );
         let _ = Command::new(system32_exe("cmd.exe"))
-            .args(["/C", &cmd])
+            .current_dir(env::temp_dir())
+            .env("RR_DEL_DIR", &dir)
+            .raw_arg(r#"/C "ping 127.0.0.1 -n 4 > nul & rmdir /S /Q "%RR_DEL_DIR%"""#)
             .creation_flags(0x0800_0000)
             .spawn();
     }
@@ -654,7 +652,7 @@ impl Ui {
             TEXT,
         );
         let sub = match self.stage {
-            Stage::Ready => "Игровой маршрут для Windows 11",
+            Stage::Ready => "Игровой маршрут для Windows 10 / 11",
             Stage::Installing => "Установка файлов…",
             Stage::Done => "Установлено. Ярлык создан на рабочем столе",
             Stage::Failed => "Ошибка установки",

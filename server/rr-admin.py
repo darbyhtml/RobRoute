@@ -179,7 +179,11 @@ def cmd_extend(code: str, days: int) -> None:
             sys.exit(1)
         base = max(now, int(row["expires_at"] or 0))
         new_exp = base + max(1, days) * 86400
-        new_st = "new" if row["status"] == "expired" and not row["hwid"] else ("active" if row["status"] == "expired" else row["status"])
+        new_st = (
+            "new"
+            if row["status"] == "expired" and (not row["pubkey"] or not row["tunnel_ip"])
+            else ("active" if row["status"] == "expired" else row["status"])
+        )
         conn.execute("UPDATE keys SET status=?, expires_at=? WHERE code=?", (new_st, new_exp, code))
         conn.commit()
         conn.close()

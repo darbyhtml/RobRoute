@@ -449,6 +449,24 @@ class Handler(BaseHTTPRequestHandler):
                         failed = True
                         status_code, resp_obj = 403, {"ok": False, "error": "Ключ уже активирован на другом ПК"}
                     else:
+                        # Expire any stale active rows for this pubkey before duplicate check so re-activation is instant.
+                        stale = conn.execute(
+                            "SELECT code, pubkey FROM keys WHERE pubkey=? AND status='active' AND expires_at > 0 AND expires_at < ?",
+                            (pubkey, now),
+                        ).fetchall()
+                        if stale:
+                            for st_row in stale:
+                                if st_row["pubkey"]:
+                                    subprocess.run(
+                                        ["wg", "set", "rrgame", "peer", st_row["pubkey"], "remove"],
+                                        check=False,
+                                    )
+                                conn.execute(
+                                    "UPDATE keys SET status='expired', pubkey='', tunnel_ip='' WHERE code=?",
+                                    (st_row["code"],),
+                                )
+                            conn.commit()
+                            sync_wg_conf(conn)
                         # Check duplicate pubkey ONLY against currently active/owner slots BEFORE touching WG!
                         dup = conn.execute(
                             "SELECT code FROM keys WHERE pubkey=? AND code != ? AND status IN ('active','owner')",
@@ -523,16 +541,21 @@ class Handler(BaseHTTPRequestHandler):
         if not parsed:
             self.send_json(400, {"ok": False, "error": "Неверный запрос"})
             return
-        _, data = parsed
+        raw_body, data = parsed
         code = str(data.get("code", "")).strip().upper()
         hwid = str(data.get("hwid", "")).strip().lower()
         pubkey = str(data.get("pubkey", "")).strip()
-        if not (RE_CODE.match(code) and RE_PUBKEY.match(pubkey)):
+        if not (RE_CODE.match(code) and RE_HWID.match(hwid) and RE_PUBKEY.match(pubkey)):
+            record_bucket(FAILS, client_ip, 300.0)
             self.send_json(400, {"ok": False, "error": "Неверный запрос"})
             return
 
         now = int(time.time())
         status_code = 200
+        failed = False
+        has_owner_hmac = bool(self.headers.get("X-RR-Sig")) and verify_admin_auth(
+            "POST", "/api/sync", self.headers, raw_body, client_ip
+        )
         resp_obj: dict = {"ok": False, "status": "revoked", "error": "Ключ не найден"}
         try:
             with state_lock():
@@ -540,10 +563,13 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     row = conn.execute("SELECT * FROM keys WHERE code=?", (code,)).fetchone()
                     if not row:
+                        failed = True
                         resp_obj = {"ok": False, "status": "revoked", "error": "Ключ не найден"}
                     elif row["status"] == "owner":
-                        if row["pubkey"] != pubkey:
-                            resp_obj = {"ok": False, "status": "revoked", "error": "Неверный ключ"}
+                        if row["pubkey"] != pubkey or not has_owner_hmac:
+                            failed = True
+                            status_code = 403
+                            resp_obj = {"ok": False, "status": "revoked", "error": "Нет доступа"}
                         else:
                             resp_obj = {
                                 "ok": True,
@@ -556,8 +582,10 @@ class Handler(BaseHTTPRequestHandler):
                                 "servers": load_servers_catalog(),
                             }
                     elif row["status"] == "revoked":
+                        failed = True
                         resp_obj = {"ok": False, "status": "revoked", "error": "Ключ отключён владельцем"}
                     elif row["status"] == "expired" or (row["expires_at"] > 0 and row["expires_at"] < now):
+                        failed = True
                         if row["status"] == "active":
                             if row["pubkey"]:
                                 subprocess.run(
@@ -571,18 +599,13 @@ class Handler(BaseHTTPRequestHandler):
                             conn.commit()
                             sync_wg_conf(conn)
                         resp_obj = {"ok": False, "status": "expired", "error": "Срок действия ключа истёк"}
-                    elif row["status"] != "active" or (row["hwid"] and hwid and row["hwid"] != hwid):
+                    elif row["status"] != "active" or not row["hwid"] or row["hwid"] != hwid:
+                        failed = True
+                        resp_obj = {"ok": False, "status": "revoked", "error": "Ключ перепривязан к другому ПК"}
+                    elif not row["pubkey"] or row["pubkey"] != pubkey or not row["tunnel_ip"]:
+                        failed = True
                         resp_obj = {"ok": False, "status": "revoked", "error": "Ключ перепривязан к другому ПК"}
                     else:
-                        # If owner extended an expired key and client still holds old pubkey, re-ensure WG peer!
-                        if row["pubkey"] != pubkey and row["tunnel_ip"]:
-                            subprocess.run(
-                                ["wg", "set", "rrgame", "peer", pubkey, "allowed-ips", f"{row['tunnel_ip']}/32"],
-                                check=False,
-                            )
-                            conn.execute("UPDATE keys SET pubkey=? WHERE code=?", (pubkey, code))
-                            conn.commit()
-                            sync_wg_conf(conn)
                         resp_obj = {
                             "ok": True,
                             "status": "active",
@@ -597,6 +620,8 @@ class Handler(BaseHTTPRequestHandler):
                     conn.close()
         except Exception:
             status_code, resp_obj = 500, {"ok": False, "error": "Внутренняя ошибка сервера"}
+        if failed:
+            record_bucket(FAILS, client_ip, 300.0)
         self.send_json(status_code, resp_obj)
 
     def handle_admin(self) -> None:

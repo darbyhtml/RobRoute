@@ -546,11 +546,12 @@ impl View {
         matches!(self.mode, Mode::Idle | Mode::Error)
     }
     fn power_enabled(&self) -> bool {
-        self.can_select()
-            || matches!(
-                self.mode,
-                Mode::Checking | Mode::Running | Mode::WaitingVpn | Mode::Reconnecting
-            )
+        !self.update_busy
+            && (self.can_select()
+                || matches!(
+                    self.mode,
+                    Mode::Checking | Mode::Running | Mode::WaitingVpn | Mode::Reconnecting
+                ))
     }
     fn rob(&self) -> bool {
         games::is_rob_run(&self.path)
@@ -664,7 +665,7 @@ impl View {
             }
             Page::Settings => {
                 let mut v = vec![Ping, Mini, AutoConn, Auto, CopyDiag];
-                if self.can_select() && self.profile_code != "OWNER-LAPTOP" {
+                if self.can_select() && !self.is_admin {
                     v.push(ChangeKey);
                 }
                 v
@@ -794,16 +795,13 @@ impl View {
             (16..=404, 168..=219) if self.page == Page::Settings => AutoConn,
             (16..=404, 220..=272) if self.page == Page::Settings => Auto,
             (16..=404, 452..=512)
-                if self.page == Page::Settings
-                    && !(self.can_select() && self.profile_code != "OWNER-LAPTOP") =>
+                if self.page == Page::Settings && !(self.can_select() && !self.is_admin) =>
             {
                 CopyDiag
             }
             (16..=204, 452..=512) if self.page == Page::Settings => CopyDiag,
             (216..=404, 452..=512)
-                if self.page == Page::Settings
-                    && self.can_select()
-                    && self.profile_code != "OWNER-LAPTOP" =>
+                if self.page == Page::Settings && self.can_select() && !self.is_admin =>
             {
                 ChangeKey
             }
@@ -1375,11 +1373,24 @@ impl App {
         let Some(rel) = self.v.update.clone() else {
             return;
         };
+        self.auto_seen_game = true;
+        if let Some(c) = self.connect_cancel.take() {
+            c.store(true, Relaxed);
+        }
+        self.reconnecting = false;
+        self.reconnect_attempt = 0;
+        self.reconnect_at = None;
+        self.vpn_wait_at = None;
+        self.vpn_probe_rx = None;
+        self.pending = None;
         let active_st = if let Some(s) = self.session.as_mut() {
             s.stop_at = Some(Instant::now());
             let _ = s.st.stop();
+            self.v.mode = Mode::Stopping;
+            self.v.status = "Обновление…".into();
             Some(s.st.clone())
         } else {
+            self.v.idle();
             None
         };
         self.v.update_busy = true;
@@ -1948,7 +1959,7 @@ impl App {
                 }
                 Ok(profile::SyncResult::Rejected(reason)) => {
                     self.sync_rx = None;
-                    self.reconnecting = false;
+                    self.cancel_waiting();
                     if let Some(s) = self.session.as_mut() {
                         let _ = s.st.stop();
                     }
@@ -1956,6 +1967,9 @@ impl App {
                     profile::clear();
                     servers::clear_remote_cache();
                     self.profile = None;
+                    self.v.profile_code.clear();
+                    self.v.profile_label.clear();
+                    self.v.days_left = -1;
                     self.v.idle();
                     self.v.activate_err = reason.clone();
                     self.v.page(Page::Activate);
@@ -2011,11 +2025,13 @@ impl App {
             match rx.try_recv() {
                 Ok(Some(rel)) => {
                     self.update_check_rx = None;
-                    self.push_toast(
-                        format!("Доступна версия {}", rel.version),
-                        "Открой RobRoute и нажми «Обновить»",
-                        false,
-                    );
+                    if self.v.page != Page::Activate {
+                        self.push_toast(
+                            format!("Доступна версия {}", rel.version),
+                            "Открой RobRoute и нажми «Обновить»",
+                            false,
+                        );
+                    }
                     self.v.update = Some(rel);
                     self.v.update_err.clear();
                     dirty = true;
@@ -2339,7 +2355,11 @@ impl App {
                     }
                 }
             }
-        } else if self.v.page != Page::Activate && self.v.prefs & 32 != 0 && self.v.can_select() {
+        } else if self.v.page != Page::Activate
+            && !self.v.update_busy
+            && self.v.prefs & 32 != 0
+            && self.v.can_select()
+        {
             let running = owners::is_running(&self.v.path);
             if running && !self.auto_seen_game {
                 self.auto_seen_game = true;
@@ -3101,7 +3121,13 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                                     });
                                     Action::None
                                 }
-                                tray::TrayCmd::Exit => app(|a| a.stop(true)),
+                                tray::TrayCmd::Exit => app(|a| {
+                                    if a.v.update_busy {
+                                        Action::None
+                                    } else {
+                                        a.stop(true)
+                                    }
+                                }),
                             };
                             handle(hwnd, action);
                         }

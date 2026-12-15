@@ -1176,7 +1176,7 @@ impl Surface<'_> {
                 }
 
                 // Bottom action row (y = 452..512, h = 60)
-                let show_key = v.can_select() && v.profile_code != "OWNER-LAPTOP";
+                let show_key = v.can_select() && !v.is_admin;
                 if show_key {
                     self.tile(
                         16.,
@@ -2249,7 +2249,7 @@ impl Canvas {
                 self.text(&ver, (232, 406, 156, 18), 11, 400, SUBTLE, DT_LEFT);
 
                 // Bottom actions
-                let show_key = v.can_select() && v.profile_code != "OWNER-LAPTOP";
+                let show_key = v.can_select() && !v.is_admin;
                 if show_key {
                     self.text("Диагностика", (20, 452, 180, 60), 13, 500, TEXT, DT_CENTER);
                     self.text(
@@ -2649,7 +2649,7 @@ fn native_frames_and_controls() {
     for dpi in [96, 120, 144, 192] {
         let mut v = View::new(GAME.into());
         v.is_admin = true;
-        v.profile_code = "OWNER-LAPTOP".into();
+        v.profile_code = "ADM-TEST-0001".into();
         v.profile_label = "Владелец".into();
         v.ram = "5.5 МБ".into();
         let mut c = Canvas::new(dpi, &v).unwrap();
@@ -2771,7 +2771,8 @@ fn native_frames_and_controls() {
         c.draw(&v);
         preview(&mut c, "friend-settings", dpi);
 
-        // Home with Update pill
+        // Home with Update pill (clean idle state, no stale sparkline!)
+        v.idle();
         v.page(Page::Home);
         v.update = Some(updater::ReleaseInfo {
             version: "2.3.0".into(),
@@ -2783,5 +2784,11 @@ fn native_frames_and_controls() {
         assert_eq!(v.hit(220, 24), Item::UpdateBanner);
         c.draw(&v);
         preview(&mut c, "home-update", dpi);
+
+        // Home while actively downloading & applying update
+        v.update_busy = true;
+        c.draw(&v);
+        preview(&mut c, "home-updating", dpi);
+        v.update_busy = false;
     }
 }

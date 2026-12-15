@@ -213,12 +213,13 @@ fn discover_installed() -> Vec<PathBuf> {
             found.push(p);
         }
     }
-    for lib in steam_libraries() {
-        let common = lib.join("steamapps").join("common");
-        for g in KNOWN_STEAM {
-            let candidate = common.join(g.steam_rel);
+    let libs = steam_libraries();
+    for g in KNOWN_STEAM {
+        for lib in &libs {
+            let candidate = lib.join("steamapps").join("common").join(g.steam_rel);
             if candidate.is_file() && !found.iter().any(|x| display_name(x) == g.name) {
                 add(&mut found, candidate);
+                break;
             }
         }
     }
