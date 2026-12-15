@@ -213,38 +213,35 @@ pub(super) fn tooltip_for(v: &View) -> String {
     match v.mode {
         Mode::Idle => {
             if v.prefs & 32 != 0 {
-                format!("RobRoute — Ждём {} (авто)", v.game_name())
+                format!("RobRoute: ожидание {}", v.game_name())
             } else {
-                "RobRoute — Отключено".into()
+                "RobRoute: отключено".into()
             }
         }
-        Mode::Checking => "RobRoute — Проверяем маршрут…".into(),
-        Mode::WaitingVpn => "RobRoute — Жду отключения другого VPN…".into(),
-        Mode::Reconnecting => "RobRoute — Переподключение…".into(),
-        Mode::Stopping => "RobRoute — Отключение…".into(),
-        Mode::Error => format!("RobRoute — {}", v.status),
+        Mode::Checking => "RobRoute: проверка маршрута…".into(),
+        Mode::WaitingVpn => "RobRoute: ожидание отключения другого VPN".into(),
+        Mode::Reconnecting => "RobRoute: переподключение…".into(),
+        Mode::Stopping => "RobRoute: отключение…".into(),
+        Mode::Error => format!("RobRoute: {}", v.status),
         Mode::Running => {
-            let tag = if v.redundant {
-                " · Анти-потери"
-            } else if v.cloaked {
-                " · Анти-DPI"
+            let show_ping = v.prefs & 1 != 0 && v.ping > 0 && v.ping != u64::MAX;
+            let base = if v.ping == u64::MAX {
+                "Сервер не отвечает"
+            } else if v.sent == 0 && v.direct == 0 {
+                "Ожидание игры"
+            } else if v.received == 0 && v.direct == 0 {
+                "Ожидание трафика"
             } else {
-                ""
+                "Подключено"
             };
-            if v.ping > 0 && v.ping != u64::MAX && !v.status.contains("мс") {
+            if show_ping {
                 if v.loss_pct > 0 {
-                    format!(
-                        "RobRoute — {} ({} мс · {}%{})",
-                        v.status, v.ping, v.loss_pct, tag
-                    )
+                    format!("RobRoute: {base} ({} мс, {}% потерь)", v.ping, v.loss_pct)
                 } else {
-                    format!(
-                        "RobRoute — {} ({} мс · ±{} мс{})",
-                        v.status, v.ping, v.jitter, tag
-                    )
+                    format!("RobRoute: {base} ({} мс, ±{} мс)", v.ping, v.jitter)
                 }
             } else {
-                format!("RobRoute — {}{}", v.status, tag)
+                format!("RobRoute: {base}")
             }
         }
     }
@@ -426,25 +423,25 @@ pub(super) fn show_menu(
             menu,
             chk(8),
             IDM_EU as usize,
-            wide("Только Европа (~50 мс)").as_ptr(),
+            wide("Только Европа").as_ptr(),
         );
         AppendMenuW(
             menu,
             chk(16),
             IDM_CLOAK as usize,
-            wide("Маскировка (анти-DPI)").as_ptr(),
+            wide("Маскировка DPI").as_ptr(),
         );
         AppendMenuW(
             menu,
             chk(64),
             IDM_REDUND as usize,
-            wide("Анти-потери (страховка)").as_ptr(),
+            wide("Анти-потери ×2").as_ptr(),
         );
         AppendMenuW(
             menu,
             chk(32),
             IDM_AUTOCONN as usize,
-            wide("Автоподключение при игре").as_ptr(),
+            wide("Подключать при запуске игры").as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, IDM_EXIT as usize, wide("Закрыть").as_ptr());

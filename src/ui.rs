@@ -33,7 +33,7 @@ const WIDTH: i32 = 420;
 const HEIGHT: i32 = 610;
 const ADMIN_PER_PAGE: usize = 3;
 const CLASS_NAME: &str = "RobRoute.Session";
-const VPN_WARNING: &str = "Обнаружен другой VPN — отключи его";
+const VPN_WARNING: &str = "Обнаружен другой VPN. Отключите его.";
 const STEAM_ICON: &str =
     r"C:\Program Files (x86)\Steam\steam\games\6925066dc70cf9453455a8c1db9539521a116f63.ico";
 const PREFS: &str = r"Software\RobRoute";
@@ -205,10 +205,7 @@ enum AdminPendingConfirm {
 struct Anim {
     toggle: [f32; 7],
     power_t: f32,
-    dock_pos: f32,
-    ripple_t: f32,
     spin: f32,
-    shake_t: f32,
     caret_on: bool,
     last_step: Instant,
     last_caret: Instant,
@@ -216,13 +213,13 @@ struct Anim {
     inline_toast_warn: bool,
     inline_toast_until: Option<Instant>,
 }
-fn dock_index_for(page: Page) -> Option<f32> {
+fn dock_index_for(page: Page) -> Option<usize> {
     match page {
-        Page::Home => Some(0.0),
-        Page::Games => Some(1.0),
-        Page::Servers => Some(2.0),
-        Page::Settings => Some(3.0),
-        Page::Admin => Some(4.0),
+        Page::Home => Some(0),
+        Page::Games => Some(1),
+        Page::Servers => Some(2),
+        Page::Settings => Some(3),
+        Page::Admin => Some(4),
         _ => None,
     }
 }
@@ -237,10 +234,7 @@ impl Anim {
         Self {
             toggle,
             power_t: 0.0,
-            dock_pos: 0.0,
-            ripple_t: 1.0,
             spin: 0.0,
-            shake_t: 1.0,
             caret_on: true,
             last_step: now,
             last_caret: now,
@@ -253,14 +247,6 @@ impl Anim {
         self.inline_toast = msg.into();
         self.inline_toast_warn = warn;
         self.inline_toast_until = Some(Instant::now() + Duration::from_millis(2200));
-    }
-    fn trigger_ripple(&mut self) {
-        self.ripple_t = 0.0;
-        self.last_step = Instant::now();
-    }
-    fn trigger_shake(&mut self) {
-        self.shake_t = 0.0;
-        self.last_step = Instant::now();
     }
     fn needs_tick(
         &self,
@@ -279,14 +265,6 @@ impl Anim {
         }
         let p_target = if mode == Mode::Running { 1.0 } else { 0.0 };
         if (self.power_t - p_target).abs() > 0.005 {
-            return true;
-        }
-        if let Some(dt) = dock_index_for(page)
-            && (self.dock_pos - dt).abs() > 0.005
-        {
-            return true;
-        }
-        if self.ripple_t < 1.0 || self.shake_t < 1.0 {
             return true;
         }
         if matches!(
@@ -321,7 +299,7 @@ impl Anim {
         let mut changed = false;
 
         let bits = [1u32, 2, 32, 4, 8, 16, 64];
-        let step_tog = dt / 0.16;
+        let step_tog = dt / 0.15;
         for (i, &b) in bits.iter().enumerate() {
             let target = if prefs & b != 0 { 1.0 } else { 0.0 };
             let cur = self.toggle[i];
@@ -336,30 +314,12 @@ impl Anim {
         }
         let p_target = if mode == Mode::Running { 1.0 } else { 0.0 };
         if (self.power_t - p_target).abs() > 0.001 {
-            let step_p = dt / 0.22;
+            let step_p = dt / 0.15;
             self.power_t = if self.power_t < p_target {
                 (self.power_t + step_p).min(p_target)
             } else {
                 (self.power_t - step_p).max(p_target)
             };
-            changed = true;
-        }
-        if let Some(d_target) = dock_index_for(page) {
-            let diff = d_target - self.dock_pos;
-            if diff.abs() > 0.004 {
-                self.dock_pos += diff * (dt * 18.0).min(1.0);
-                if (d_target - self.dock_pos).abs() <= 0.004 {
-                    self.dock_pos = d_target;
-                }
-                changed = true;
-            }
-        }
-        if self.ripple_t < 1.0 {
-            self.ripple_t = (self.ripple_t + dt / 0.45).min(1.0);
-            changed = true;
-        }
-        if self.shake_t < 1.0 {
-            self.shake_t = (self.shake_t + dt / 0.26).min(1.0);
             changed = true;
         }
         let spinning = (matches!(
@@ -451,7 +411,7 @@ fn admin_row_buttons(row: &profile::AdminKeyRow, idx: usize) -> Vec<(Item, i32, 
     let mut specs: Vec<(Item, i32)> = Vec::with_capacity(4);
     specs.push((Item::AdminCopy(idx), 28));
     if row.status != "revoked" && row.days_left >= 0 {
-        specs.push((Item::AdminExtend(idx), 40));
+        specs.push((Item::AdminExtend(idx), 48));
     }
     if row.status == "active" {
         specs.push((Item::AdminReset(idx), 28));
@@ -459,12 +419,12 @@ fn admin_row_buttons(row: &profile::AdminKeyRow, idx: usize) -> Vec<(Item, i32, 
     if matches!(row.status.as_str(), "new" | "active") {
         specs.push((Item::AdminRevoke(idx), 28));
     }
-    let mut right = 390i32;
+    let mut right = 388i32;
     let mut out = Vec::with_capacity(specs.len());
     for (item, w) in specs.into_iter().rev() {
         right -= w;
         out.push((item, right, w));
-        right -= 5;
+        right -= 4;
     }
     out.reverse();
     out
@@ -479,7 +439,11 @@ impl View {
     }
     fn games_browse_y(&self) -> i32 {
         let shown = self.games.len().min(5) as i32;
-        (88 + 70 * shown).min(444)
+        (64 + 72 * shown).min(424)
+    }
+    fn servers_bench_y(&self) -> i32 {
+        let shown = self.servers.len().clamp(1, 3) as i32;
+        136 + 72 * shown
     }
     fn clamp_admin_page(&mut self) {
         let len = self.admin_filtered_keys().len();
@@ -512,7 +476,7 @@ impl View {
             hot: Item::None,
             focus: Item::None,
             down: Item::None,
-            prefs: 4,
+            prefs: 5,
             ping: 0,
             jitter: 0,
             loss_pct: 0,
@@ -555,7 +519,7 @@ impl View {
             admin_return: Page::Settings,
             page_changed_at: Instant::now() - Duration::from_secs(1),
             wheel_accum: 0,
-            anim: Anim::new(4),
+            anim: Anim::new(5),
         }
     }
     fn anim_needs_tick(&self) -> bool {
@@ -647,7 +611,7 @@ impl View {
     fn idle(&mut self) {
         self.mode = Mode::Idle;
         self.status = if self.prefs & 32 != 0 {
-            "Ждём запуск игры (авто)".into()
+            "Автоподключение".into()
         } else {
             "Отключено".into()
         };
@@ -785,76 +749,76 @@ impl View {
     fn hit(&self, x: i32, y: i32) -> Item {
         use Item::*;
         match (x, y) {
-            // Top bar chrome (420x610, header height 54)
-            (374..=408, 10..=44) => Close,
-            (338..=372, 10..=44) => Minimize,
-            (300..=334, 10..=44)
+            // Native Win11 titlebar controls (420x610, header height 48)
+            (374..=420, 0..=36) => Close,
+            (330..=373, 0..=36) => Minimize,
+            (294..=329, 0..=36)
                 if (self.page == Page::Servers && !self.ping_servers_busy)
                     || (self.page == Page::Admin && !self.admin_busy) =>
             {
                 Refresh
             }
-            (14..=48, 10..=44) if self.page == Page::Files => Back,
-            // Floating bottom dock
-            (24..=396, 534..=592) if self.has_dock() => {
+            (8..=44, 6..=42) if self.page == Page::Files => Back,
+            // Flush native bottom tab bar
+            (16..=404, 536..=610) if self.has_dock() => {
                 let n = self.dock_count() as i32;
-                let idx = (((x - 24) * n) / 372).clamp(0, n - 1) as u8;
+                let idx = (((x - 16) * n) / 388).clamp(0, n - 1) as u8;
                 Dock(idx)
             }
             // Activate page
-            (290..=374, 268..=304) if self.page == Page::Activate && !self.activate_busy => {
+            (300..=382, 270..=306) if self.page == Page::Activate && !self.activate_busy => {
                 PasteCode
             }
-            (38..=382, 260..=312) if self.page == Page::Activate => CodeBox,
-            (38..=382, 330..=382) if self.page == Page::Activate && !self.activate_busy => {
+            (32..=388, 264..=312) if self.page == Page::Activate => CodeBox,
+            (32..=388, 328..=376) if self.page == Page::Activate && !self.activate_busy => {
                 ActivateBtn
             }
-            // Home page (Bento 2.0)
-            (152..=324, 13..=41)
+            // Home page (unified 16px margin & 12px gaps)
+            (156..=292, 10..=38)
                 if self.page == Page::Home && self.update.is_some() && !self.update_busy =>
             {
                 UpdateBanner
             }
-            (294..=392, 92..=150) if self.page == Page::Home && self.power_enabled() => Power,
-            (18..=204, 256..=344) if self.page == Page::Home && self.can_select() => Game,
-            (216..=402, 256..=344) if self.page == Page::Home && self.can_select() => HomeServer,
-            (18..=204, 356..=444) if self.page == Page::Home => Cloak,
-            (216..=402, 356..=444) if self.page == Page::Home => Redund,
-            (18..=402, 456..=514) if self.page == Page::Home => Eu,
-            // Settings page (4-row glass card + telemetry/license + actions)
-            (18..=402, 68..=120) if self.page == Page::Settings => Ping,
-            (18..=402, 121..=173) if self.page == Page::Settings => Mini,
-            (18..=402, 174..=226) if self.page == Page::Settings => AutoConn,
-            (18..=402, 227..=280) if self.page == Page::Settings => Auto,
-            (18..=402, 456..=514)
+            (296..=392, 90..=146) if self.page == Page::Home && self.power_enabled() => Power,
+            (16..=204, 252..=340) if self.page == Page::Home && self.can_select() => Game,
+            (216..=404, 252..=340) if self.page == Page::Home && self.can_select() => HomeServer,
+            (16..=204, 352..=440) if self.page == Page::Home => Cloak,
+            (216..=404, 352..=440) if self.page == Page::Home => Redund,
+            (16..=404, 452..=510) if self.page == Page::Home => Eu,
+            // Settings page (4x52px behavior rows + telemetry/profile + action)
+            (16..=404, 64..=115) if self.page == Page::Settings => Ping,
+            (16..=404, 116..=167) if self.page == Page::Settings => Mini,
+            (16..=404, 168..=219) if self.page == Page::Settings => AutoConn,
+            (16..=404, 220..=272) if self.page == Page::Settings => Auto,
+            (16..=404, 452..=512)
                 if self.page == Page::Settings
                     && !(self.can_select() && self.profile_code != "OWNER-LAPTOP") =>
             {
                 CopyDiag
             }
-            (18..=204, 456..=514) if self.page == Page::Settings => CopyDiag,
-            (216..=402, 456..=514)
+            (16..=204, 452..=512) if self.page == Page::Settings => CopyDiag,
+            (216..=404, 452..=512)
                 if self.page == Page::Settings
                     && self.can_select()
                     && self.profile_code != "OWNER-LAPTOP" =>
             {
                 ChangeKey
             }
-            // Admin page (Concept 2: 3 KPI filter cards + Create card + 3 friend cards)
-            (18..=139, 66..=134) if self.page == Page::Admin => AdminFilter(1),
-            (149..=270, 66..=134) if self.page == Page::Admin => AdminFilter(0),
-            (280..=402, 66..=134) if self.page == Page::Admin => AdminFilter(2),
-            (30..=274, 156..=190) if self.page == Page::Admin => AdminName,
-            (284..=390, 156..=190) if self.page == Page::Admin && !self.admin_busy => AdminCreate,
-            (30..=149, 200..=232) if self.page == Page::Admin => AdminDays(7),
-            (150..=269, 200..=232) if self.page == Page::Admin => AdminDays(30),
-            (270..=390, 200..=232) if self.page == Page::Admin => AdminDays(0),
-            (18..=402, 256..=482) if self.page == Page::Admin => {
+            // Admin page (summary + 3-segment filter + create card + 3 friend cards)
+            (16..=145, 98..=130) if self.page == Page::Admin => AdminFilter(0),
+            (146..=274, 98..=130) if self.page == Page::Admin => AdminFilter(1),
+            (275..=404, 98..=130) if self.page == Page::Admin => AdminFilter(2),
+            (32..=276, 156..=188) if self.page == Page::Admin => AdminName,
+            (284..=388, 156..=188) if self.page == Page::Admin && !self.admin_busy => AdminCreate,
+            (32..=150, 200..=232) if self.page == Page::Admin => AdminDays(7),
+            (151..=269, 200..=232) if self.page == Page::Admin => AdminDays(30),
+            (270..=388, 200..=232) if self.page == Page::Admin => AdminDays(0),
+            (16..=404, 256..=482) if self.page == Page::Admin => {
                 let idx = ((y - 256) / 76) as usize;
                 let rem = (y - 256) % 76;
                 let list = self.admin_filtered_keys();
                 let start = self.admin_page * ADMIN_PER_PAGE;
-                if (34..=64).contains(&rem) && idx < ADMIN_PER_PAGE && start + idx < list.len() {
+                if (34..=62).contains(&rem) && idx < ADMIN_PER_PAGE && start + idx < list.len() {
                     let row = list[start + idx];
                     let confirming = self.admin_confirm.as_ref().is_some_and(|c| match c {
                         AdminPendingConfirm::Reset(code) | AdminPendingConfirm::Revoke(code) => {
@@ -864,7 +828,7 @@ impl View {
                     if confirming {
                         if (236..=350).contains(&x) && !self.admin_busy {
                             AdminConfirm
-                        } else if (356..=390).contains(&x) {
+                        } else if (354..=388).contains(&x) {
                             AdminCancel
                         } else {
                             None
@@ -886,35 +850,42 @@ impl View {
                     None
                 }
             }
-            (18..=104, 488..=520) if self.page == Page::Admin && self.admin_page > 0 => AdminPrev,
-            (316..=402, 488..=520)
+            (16..=102, 488..=520) if self.page == Page::Admin && self.admin_page > 0 => AdminPrev,
+            (318..=404, 488..=520)
                 if self.page == Page::Admin
                     && (self.admin_page + 1) * ADMIN_PER_PAGE < self.admin_filtered_keys().len() =>
             {
                 AdminNext
             }
-            // Servers page (Auto + 3 servers + EU Bench + Admin edit)
-            (18..=402, 70..=132) if self.page == Page::Servers && self.can_select() => ServerAuto,
-            (18..=402, 144..=350) if self.page == Page::Servers && self.can_select() => {
-                let idx = ((y - 144) / 70) as usize;
-                let rem = (y - 144) % 70;
-                if rem <= 60 && idx < self.servers.len().min(3) {
-                    ServerPick(idx)
+            // Servers page (Auto + servers + EU Bench directly below + Admin edit)
+            (16..=404, 64..=124) if self.page == Page::Servers && self.can_select() => ServerAuto,
+            (16..=404, 136..=516) if self.page == Page::Servers => {
+                let by = self.servers_bench_y();
+                if y >= by && y <= by + 84 && !self.bench_busy {
+                    Bench
+                } else if self.is_admin && y >= by + 96 && y <= by + 152 {
+                    EditServers
+                } else if self.can_select() && y < by {
+                    let idx = ((y - 136) / 72) as usize;
+                    let rem = (y - 136) % 72;
+                    if rem <= 60 && idx < self.servers.len().min(3) {
+                        ServerPick(idx)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             }
-            (18..=402, 362..=446) if self.page == Page::Servers && !self.bench_busy => Bench,
-            (18..=402, 460..=516) if self.page == Page::Servers && self.is_admin => EditServers,
             // Games page
-            (18..=402, 88..=508) if self.page == Page::Games && self.can_select() => {
+            (16..=404, 64..=484) if self.page == Page::Games && self.can_select() => {
                 let shown = self.games.len().min(5);
                 let by = self.games_browse_y();
                 if y >= by && y <= by + 60 {
                     Browse
                 } else if y < by {
-                    let idx = ((y - 88) / 70) as usize;
-                    let rem = (y - 88) % 70;
+                    let idx = ((y - 64) / 72) as usize;
+                    let rem = (y - 64) % 72;
                     if rem <= 60 && idx < shown {
                         GamePick(idx)
                     } else {
@@ -941,17 +912,17 @@ impl View {
         let text = if self.ping == u64::MAX {
             "Сервер не отвечает"
         } else if self.sent == 0 && self.direct == 0 {
-            "Ждём запуск игры"
+            "Ожидание игры"
         } else if self.received == 0 && self.direct == 0 {
-            "Ждём ответ игры"
+            "Ожидание трафика"
         } else {
             "Подключено"
         };
         self.status = if self.prefs & 1 != 0 && self.ping != 0 && self.ping != u64::MAX {
             if self.loss_pct > 0 {
-                format!("{text}  ·  {} мс  ·  {}%", self.ping, self.loss_pct)
+                format!("{text} ({} мс, {}%)", self.ping, self.loss_pct)
             } else {
-                format!("{text}  ·  {} мс  ·  ±{}", self.ping, self.jitter)
+                format!("{text} ({} мс, ±{})", self.ping, self.jitter)
             }
         } else {
             text.into()
@@ -972,7 +943,7 @@ fn load_prefs() -> u32 {
             &mut 4,
         )
     };
-    if err == 0 { value & 127 } else { 4 }
+    if err == 0 { value & 127 } else { 5 }
 }
 fn save_prefs(value: u32) -> bool {
     unsafe {
@@ -1336,7 +1307,7 @@ impl App {
         }
         let name = self.v.admin_name.trim().to_owned();
         if name.is_empty() {
-            self.v.anim.flash_toast("Введи имя друга", true);
+            self.v.anim.flash_toast("Введите имя", true);
             return;
         }
         let days = self.v.admin_days;
@@ -1369,12 +1340,11 @@ impl App {
         let code = profile::extract_code(&self.v.code_input);
         self.v.code_input = code.clone();
         if code.len() < 8 {
-            self.v.activate_err = "Введи ключ вида ROB-XXXX-XXXX".into();
-            self.v.anim.trigger_shake();
+            self.v.activate_err = "Введите ключ вида ROB-XXXX-XXXX".into();
             return;
         }
         self.v.activate_busy = true;
-        self.v.activate_err = "Проверяем ключ…".into();
+        self.v.activate_err = "Проверка ключа…".into();
         let (tx, rx) = mpsc::channel();
         self.activate_rx = Some(rx);
         thread::spawn(move || {
@@ -1443,7 +1413,7 @@ impl App {
         if !self.reconnecting {
             self.v.page(Page::Home);
             self.v.mode = Mode::Checking;
-            self.v.status = "Проверяем маршрут…".into();
+            self.v.status = "Проверка маршрута…".into();
         } else {
             self.v.mode = Mode::Reconnecting;
             self.v.status = "Переподключение…".into();
@@ -1531,9 +1501,9 @@ impl App {
                     .map(|v| v.0)
             };
             let text = match (direct, via_vps) {
-                (Some(d), Some(v)) => format!("Прямо {d} · VPS {v} мс"),
-                (None, Some(v)) => format!("Прямо — · VPS {v} мс"),
-                (Some(d), None) => format!("Прямо {d} · VPS —"),
+                (Some(d), Some(v)) => format!("Напрямую {d} мс, сервер {v} мс"),
+                (None, Some(v)) => format!("Напрямую —, сервер {v} мс"),
+                (Some(d), None) => format!("Напрямую {d} мс, сервер —"),
                 (None, None) => "Нет ответа".into(),
             };
             let _ = tx.send(text);
@@ -1689,7 +1659,7 @@ impl App {
                     self.v.sent,
                     self.v.received,
                 );
-                return Action::CopyText(report, "✓ Диагностика скопирована".into());
+                return Action::CopyText(report, "Диагностика скопирована".into());
             }
             ChangeKey => {
                 profile::clear();
@@ -1736,7 +1706,7 @@ impl App {
                 if self.v.servers_return == Page::Home {
                     self.open_home();
                 } else {
-                    self.v.anim.flash_toast("✓ Сервер: авто-выбор", false);
+                    self.v.anim.flash_toast("Выбран автовыбор", false);
                 }
             }
             ServerPick(idx) => {
@@ -1749,7 +1719,7 @@ impl App {
                     if self.v.servers_return == Page::Home {
                         self.open_home();
                     } else {
-                        self.v.anim.flash_toast(format!("✓ Сервер: {name}"), false);
+                        self.v.anim.flash_toast(format!("Сервер: {name}"), false);
                     }
                 }
             }
@@ -1762,7 +1732,7 @@ impl App {
             AdminDays(d) => self.v.admin_days = d,
             AdminCreate => self.start_admin_create(),
             AdminFilter(f) => {
-                self.v.admin_filter = if f != 0 && self.v.admin_filter == f { 0 } else { f };
+                self.v.admin_filter = f;
                 self.v.admin_page = 0;
                 self.v.admin_confirm = Option::None;
             }
@@ -1778,7 +1748,7 @@ impl App {
                 let list = self.v.admin_filtered_keys();
                 if let Some(row) = list.get(self.v.admin_page * ADMIN_PER_PAGE + idx) {
                     let code = row.code.clone();
-                    return Action::CopyText(code.clone(), format!("✓ Скопирован: {code}"));
+                    return Action::CopyText(code.clone(), format!("Скопирован: {code}"));
                 }
             }
             AdminExtend(idx) => {
@@ -1788,7 +1758,7 @@ impl App {
                     let label = row.label.clone();
                     self.start_admin_op(move || {
                         profile::admin_extend(&code, 30)?;
-                        Ok(format!("✓ {label}: +30 дн."))
+                        Ok(format!("{label}: +30 дн."))
                     });
                 }
             }
@@ -1810,11 +1780,11 @@ impl App {
                     match conf {
                         AdminPendingConfirm::Reset(code) => self.start_admin_op(move || {
                             profile::admin_reset_pc(&code)?;
-                            Ok(format!("✓ ПК сброшен ({code})"))
+                            Ok(format!("Привязка ПК сброшена ({code})"))
                         }),
                         AdminPendingConfirm::Revoke(code) => self.start_admin_op(move || {
                             profile::admin_revoke(&code)?;
-                            Ok(format!("✓ Отключён ({code})"))
+                            Ok(format!("Отозван ({code})"))
                         }),
                     }
                 }
@@ -1900,7 +1870,7 @@ impl App {
                         self.start_admin_overview();
                     }
                     return (
-                        Action::CopyText(code.clone(), format!("✓ Создан и скопирован: {code}")),
+                        Action::CopyText(code.clone(), format!("Создан и скопирован: {code}")),
                         true,
                     );
                 }
@@ -2013,7 +1983,7 @@ impl App {
                     self.v.idle();
                     self.push_toast(
                         "RobRoute активирован",
-                        format!("Привет, {}!", prof.label),
+                        format!("Профиль: {}", prof.label),
                         false,
                     );
                     dirty = true;
@@ -2022,14 +1992,12 @@ impl App {
                     self.activate_rx = None;
                     self.v.activate_busy = false;
                     self.v.activate_err = msg;
-                    self.v.anim.trigger_shake();
                     dirty = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.activate_rx = None;
                     self.v.activate_busy = false;
                     self.v.activate_err = "Ошибка активации".into();
-                    self.v.anim.trigger_shake();
                     dirty = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => (),
@@ -2136,12 +2104,12 @@ impl App {
                     self.v.idle();
                     self.v.page(Page::Home);
                     self.v.mode = Mode::WaitingVpn;
-                    self.v.status = "Отключи другой VPN — жду…".into();
+                    self.v.status = "Отключите другой VPN".into();
                     self.vpn_wait_at = Some(Instant::now() + Duration::from_secs(3));
                     if !was_waiting {
                         self.push_toast(
-                            "Отключи другой VPN",
-                            "Подключусь сам, как только выключишь",
+                            "Отключите другой VPN",
+                            "Подключение начнётся автоматически",
                             true,
                         );
                         return (Action::Show, true);
@@ -2186,7 +2154,6 @@ impl App {
                     self.v.active_server = server.clone();
                     self.v.cloaked = cloaked;
                     self.v.redundant = redundant;
-                    self.v.anim.trigger_ripple();
                     self.session = Some(session);
                     self.v.update_status();
                     if was_reconn {
@@ -2359,8 +2326,8 @@ impl App {
                         self.auto_seen_game = false;
                         self.reconnecting = false;
                         self.push_toast(
-                            "Туннель отключён",
-                            "Игра закрыта — RobRoute ждёт в трее",
+                            "Маршрут отключён",
+                            "Игра закрыта. RobRoute свёрнут в трей.",
                             false,
                         );
                         return (self.stop(false), true);
@@ -2511,7 +2478,7 @@ fn handle(hwnd: HWND, action: Action) {
                             if extracted.len() >= 8 {
                                 a.v.code_input = extracted;
                                 a.v.activate_err.clear();
-                                a.v.anim.flash_toast("✓ Ключ вставлен", false);
+                                a.v.anim.flash_toast("Ключ вставлен", false);
                             } else {
                                 a.v.anim.flash_toast("В буфере нет ключа ROB-XXXX-XXXX", true);
                             }
@@ -2760,7 +2727,7 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_LBUTTONDOWN => {
                 let target = hit(l);
-                if target == Item::None && app(|a| a.canvas.logical(point(l).1)) < 54 {
+                if target == Item::None && app(|a| a.canvas.logical(point(l).1)) < 48 {
                     return DefWindowProcW(
                         hwnd,
                         WM_NCLBUTTONDOWN,
@@ -3281,7 +3248,7 @@ pub fn show(path: PathBuf, play: bool, skip_existing: bool) -> io::Result<()> {
             }
         }
         TRAY.set(Some(tray::Tray::new(hwnd, &initial_tip, initial_state)));
-        for (attr, value) in [(33, 2u32), (20, 1), (34, 0x443329)] {
+        for (attr, value) in [(33, 2u32), (20, 1), (34, 0x323232)] {
             DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
         }
         if is_activated {
@@ -3351,33 +3318,34 @@ fn routing_locked_while_busy() {
     assert_eq!(v.hit(100, 255), Item::Auto);
     assert_eq!(v.hit(100, 485), Item::CopyDiag);
     v.page(Page::Admin);
-    assert_eq!(v.hit(317, 27), Item::Refresh);
-    assert_eq!(v.hit(80, 100), Item::AdminFilter(1));
-    assert_eq!(v.hit(210, 100), Item::AdminFilter(0));
-    assert_eq!(v.hit(340, 100), Item::AdminFilter(2));
+    assert_eq!(v.hit(312, 18), Item::Refresh);
+    assert_eq!(v.hit(80, 114), Item::AdminFilter(0));
+    assert_eq!(v.hit(210, 114), Item::AdminFilter(1));
+    assert_eq!(v.hit(340, 114), Item::AdminFilter(2));
     assert_eq!(v.hit(100, 172), Item::AdminName);
     assert_eq!(v.hit(330, 172), Item::AdminCreate);
     assert_eq!(v.hit(210, 216), Item::AdminDays(30));
     v.page(Page::Servers);
-    assert_eq!(v.hit(317, 27), Item::Refresh);
+    assert_eq!(v.hit(312, 18), Item::Refresh);
     assert_eq!(v.hit(100, 100), Item::ServerAuto);
-    assert_eq!(v.hit(100, 174), Item::ServerPick(0));
-    assert_eq!(v.hit(200, 400), Item::Bench);
-    assert_eq!(v.hit(100, 488), Item::EditServers);
+    assert_eq!(v.hit(100, 166), Item::ServerPick(0));
+    assert_eq!(v.hit(200, v.servers_bench_y() + 40), Item::Bench);
+    assert_eq!(v.hit(100, v.servers_bench_y() + 120), Item::EditServers);
     v.page(Page::Games);
-    assert_eq!(v.hit(100, 118), Item::GamePick(0));
+    assert_eq!(v.hit(100, 94), Item::GamePick(0));
     assert_eq!(v.hit(100, v.games_browse_y() + 30), Item::Browse);
 }
 #[test]
 fn activity_and_server_ping_are_distinct() {
     let mut v = View::new(PathBuf::from(GAME));
+    v.prefs &= !1;
     v.mode = Mode::Running;
     v.ping = 65;
     v.update_status();
-    assert_eq!(v.status, "Ждём запуск игры");
+    assert_eq!(v.status, "Ожидание игры");
     v.sent = 2;
     v.update_status();
-    assert_eq!(v.status, "Ждём ответ игры");
+    assert_eq!(v.status, "Ожидание трафика");
     v.received = 1;
     v.update_status();
     assert_eq!(v.status, "Подключено");
@@ -3428,7 +3396,7 @@ fn close_hides_to_tray_and_tray_states_match() {
     assert_eq!(app.activate(Item::Close), Action::Hide);
     assert_eq!(app.stop(false), Action::None);
     assert_eq!(app.stop(true), Action::Exit);
-    assert_eq!(tray::tooltip_for(&app.v), "RobRoute — Отключено");
+    assert_eq!(tray::tooltip_for(&app.v), "RobRoute: отключено");
     app.v.mode = Mode::Running;
     app.v.sent = 10;
     app.v.received = 10;
@@ -3438,8 +3406,10 @@ fn close_hides_to_tray_and_tray_states_match() {
     assert_eq!(tray::state_for(&app.v), tray::TrayState::Active);
     assert_eq!(
         tray::tooltip_for(&app.v),
-        "RobRoute — Подключено (58 мс · ±1 мс)"
+        "RobRoute: Подключено (58 мс, ±1 мс)"
     );
+    app.v.prefs &= !1;
+    assert_eq!(tray::tooltip_for(&app.v), "RobRoute: Подключено");
     app.v.mode = Mode::WaitingVpn;
     assert_eq!(tray::state_for(&app.v), tray::TrayState::Warn);
     app.toggle_power();

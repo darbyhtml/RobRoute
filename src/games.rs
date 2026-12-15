@@ -22,73 +22,73 @@ const KNOWN_STEAM: &[KnownGame] = &[
         name: "ROB RUN",
         exe_name: "rob run.exe",
         steam_rel: r"Rob Run\ROB RUN.exe",
-        hint: "EAC · Профиль EU",
+        hint: "EAC",
     },
     KnownGame {
         name: "Counter-Strike 2",
         exe_name: "cs2.exe",
         steam_rel: r"Counter-Strike Global Offensive\game\bin\win64\cs2.exe",
-        hint: "VAC · Игровой маршрут EU",
+        hint: "VAC",
     },
     KnownGame {
         name: "Dota 2",
         exe_name: "dota2.exe",
         steam_rel: r"dota 2 beta\game\bin\win64\dota2.exe",
-        hint: "VAC · Игровой маршрут EU",
+        hint: "VAC",
     },
     KnownGame {
         name: "Apex Legends",
         exe_name: "r5apex_dx12.exe",
         steam_rel: r"Apex Legends\r5apex_dx12.exe",
-        hint: "EAC · Игровой маршрут EU",
+        hint: "EAC",
     },
     KnownGame {
         name: "Apex Legends",
         exe_name: "r5apex.exe",
         steam_rel: r"Apex Legends\r5apex.exe",
-        hint: "EAC · Игровой маршрут EU",
+        hint: "EAC",
     },
     KnownGame {
         name: "PUBG",
         exe_name: "tslgame.exe",
         steam_rel: r"PUBG\TslGame\Binaries\Win64\TslGame.exe",
-        hint: "BattlEye · Игровой маршрут EU",
+        hint: "BattlEye",
     },
     KnownGame {
         name: "Rust",
         exe_name: "rustclient.exe",
         steam_rel: r"Rust\RustClient.exe",
-        hint: "EAC · Игровой маршрут EU",
+        hint: "EAC",
     },
     KnownGame {
         name: "Dead by Daylight",
         exe_name: "deadbydaylight-win64-shipping.exe",
         steam_rel: r"Dead by Daylight\DeadByDaylight\Binaries\Win64\DeadByDaylight-Win64-Shipping.exe",
-        hint: "EAC · Игровой маршрут EU",
+        hint: "EAC",
     },
     KnownGame {
         name: "DayZ",
         exe_name: "dayz_x64.exe",
         steam_rel: r"DayZ\DayZ_x64.exe",
-        hint: "BattlEye · Игровой маршрут EU",
+        hint: "BattlEye",
     },
     KnownGame {
         name: "Rainbow Six Siege",
         exe_name: "rainbowsix.exe",
         steam_rel: r"Tom Clancy's Rainbow Six Siege\RainbowSix.exe",
-        hint: "BattlEye · Игровой маршрут EU",
+        hint: "BattlEye",
     },
     KnownGame {
         name: "War Thunder",
         exe_name: "aces.exe",
         steam_rel: r"War Thunder\win64\aces.exe",
-        hint: "BattlEye · Игровой маршрут EU",
+        hint: "BattlEye",
     },
     KnownGame {
         name: "Overwatch 2",
         exe_name: "overwatch.exe",
         steam_rel: r"Overwatch\Overwatch.exe",
-        hint: "Игровой маршрут EU",
+        hint: "",
     },
 ];
 
@@ -140,16 +140,16 @@ pub fn profile_hint(path: &Path) -> &'static str {
             }
         }
         if fname.eq_ignore_ascii_case("EscapeFromTarkov.exe") {
-            return "BattlEye · Игровой маршрут EU";
+            return "BattlEye";
         }
         if fname.eq_ignore_ascii_case("FortniteClient-Win64-Shipping.exe") {
-            return "EAC · Игровой маршрут EU";
+            return "EAC";
         }
         if fname.eq_ignore_ascii_case("RobloxPlayerBeta.exe") {
-            return "Игровой маршрут EU";
+            return "";
         }
     }
-    "Пользовательская игра · Маршрут EU"
+    ""
 }
 
 fn wide(s: &str) -> Vec<u16> {

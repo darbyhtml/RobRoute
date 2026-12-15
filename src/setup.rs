@@ -1,4 +1,4 @@
-//! Single-file native Windows 11 installer & uninstaller for RobRoute 2.0 (Midnight Aurora UI).
+//! Single-file native Windows 11 installer & uninstaller for RobRoute 2.1.
 //! Extracts RobRoute.exe, verified WinDivert.dll + WinDivert64.sys, and licenses into
 //! %LOCALAPPDATA%\Programs\RobRoute, creates Desktop & Start Menu shortcuts via native Win32 COM
 //! (zero hidden PowerShell), and registers Windows Uninstall entry.
@@ -45,15 +45,21 @@ use windows_sys::{
 };
 
 const WIDTH: i32 = 420;
-const HEIGHT: i32 = 390;
-const BG_BASE: u32 = 0x090c12;
-const TEXT: u32 = 0xf3f7ff;
-const MUTE: u32 = 0x8b9bb2;
-const SUBTLE: u32 = 0x5c6b82;
-const MINT: u32 = 0x52f6c8;
-const CYAN: u32 = 0x3ec0ff;
-const DARK: u32 = 0x062022;
-const GOLD: u32 = 0xffbf69;
+const HEIGHT: i32 = 344;
+const BG_CANVAS: u32 = 0x15181e;
+const BG_CARD: u32 = 0x1c2028;
+const BG_CTRL_DIS: u32 = 0x1f242e;
+const BORDER_CARD: u32 = 0x282f3c;
+const BORDER_DIV: u32 = 0x232934;
+const TEXT: u32 = 0xf0f3f8;
+const MUTE: u32 = 0x949eae;
+const SUBTLE: u32 = 0x677282;
+const ACCENT: u32 = 0x2ec99f;
+const ACCENT_HOT: u32 = 0x3ed9ae;
+const INK_ACCENT: u32 = 0x071d17;
+const STATUS_OK: u32 = 0x45cf8e;
+const STATUS_WARN: u32 = 0xe8ae4c;
+const STATUS_ERR_FILL: u32 = 0xc42b1c;
 
 const WM_INSTALL_DONE: u32 = WM_APP + 2;
 
@@ -402,41 +408,11 @@ impl Ui {
         let s = (dpi as f32 / 96.).clamp(1., 2.5);
         let px = |n: i32| (n as f32 * s).round() as i32;
         let (w, h) = (px(WIDTH), px(HEIGHT));
-        let mut bg = vec![0u32; (w * h) as usize];
-        for py in 0..h {
-            let v = (py as f32 + 0.5) / s;
-            let dy_b = (v - 130.) / 300.;
-            for px_x in 0..w {
-                let u = (px_x as f32 + 0.5) / s;
-                let dx_b = (u - 210.) / 280.;
-                let mut p = mix(
-                    BG_BASE,
-                    0x0e1420,
-                    (1. - (dx_b * dx_b + dy_b * dy_b) * 0.6).max(0.),
-                );
-                // Top Aurora ribbon + centered badge halo
-                let d_halo = ((u - 210.).powi(2) + (v - 102.).powi(2)).sqrt();
-                let gh = (1. - d_halo / 120.).max(0.);
-                let tint = mix(CYAN, MINT, ((u - 90.) / 240.).clamp(0., 1.));
-                p = mix(p, tint, gh * gh * 0.24);
-                let dy_a = v - 50.;
-                if dy_a > -34. && dy_a < 110. {
-                    let sy = if dy_a < 0. { 18. } else { 52. };
-                    let fy = (-((dy_a / sy).powi(2))).exp();
-                    let fx = (-(((u - 210.) / 125.).powi(2))).exp();
-                    p = mix(p, tint, fy * fx * 0.22);
-                }
-                let ld = (v - 50.).abs();
-                if ld < 1.1 {
-                    let fx = (-(((u - 210.) / 108.).powi(2))).exp();
-                    let lc = mix(0x161d2a, mix(tint, 0xe8fff8, 0.35), fx * 0.78);
-                    p = mix(p, lc, (1.0 - ld).clamp(0., 1.));
-                }
-                if px_x == 0 || py == 0 || px_x == w - 1 || py == h - 1 {
-                    p = 0x1c2434;
-                }
-                bg[(py * w + px_x) as usize] = p;
-            }
+        let mut bg = vec![BG_CANVAS; (w * h) as usize];
+        let div_y = px(48).min(h - 1);
+        if div_y >= 0 {
+            let row = (div_y * w) as usize;
+            bg[row..row + w as usize].fill(BORDER_DIV);
         }
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
@@ -460,8 +436,8 @@ impl Ui {
                 GetModuleHandleW(null()),
                 1usize as _,
                 IMAGE_ICON,
-                px(60),
-                px(60),
+                px(56),
+                px(56),
                 0,
             );
             Ok(Self {
@@ -495,11 +471,11 @@ impl Ui {
         (n as f32 / self.s).floor() as i32
     }
     fn hit(&self, lx: i32, ly: i32) -> Hit {
-        if self.stage != Stage::Installing && (374..=408).contains(&lx) && (10..=44).contains(&ly) {
+        if self.stage != Stage::Installing && (374..=420).contains(&lx) && (0..=36).contains(&ly) {
             Hit::Close
         } else if self.stage != Stage::Installing
-            && (40..=380).contains(&lx)
-            && (230..=282).contains(&ly)
+            && (32..=388).contains(&lx)
+            && (228..=276).contains(&ly)
         {
             Hit::Btn
         } else {
@@ -587,6 +563,11 @@ impl Ui {
         let (x, y, w, h) = area;
         let label = wide(label);
         let font = self.get_font(size, weight);
+        let ellipsis = if align & DT_PATH_ELLIPSIS != 0 {
+            0
+        } else {
+            DT_END_ELLIPSIS
+        };
         unsafe {
             let old = SelectObject(self.dc, font);
             SetTextColor(self.dc, colorref(rgb));
@@ -601,7 +582,7 @@ impl Ui {
                 label.as_ptr(),
                 -1,
                 &mut rect,
-                align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | ellipsis,
             );
             SelectObject(self.dc, old);
         }
@@ -616,48 +597,9 @@ impl Ui {
     ) {
         self.text_align(label, area, size, weight, rgb, DT_CENTER);
     }
-    fn glass_card(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        r: f32,
-        ft: u32,
-        fb: u32,
-        bt: u32,
-        bb: u32,
-    ) {
-        let s = self.s;
-        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) };
-        let lo = |v: f32| ((v * s) as i32 - 1).max(0);
-        let hi = |v: f32| (v * s) as i32 + 2;
-        let left = lo(x);
-        let right = hi(x + w).min(self.w);
-        let inv_h = 1.0 / h.max(1.0);
-        for py in lo(y)..hi(y + h).min(self.h) {
-            let v = (py as f32 + 0.5) / s;
-            let ty = ((v - y) * inv_h).clamp(0., 1.);
-            let frow = mix(ft, fb, ty);
-            let brow = mix(bt, bb, ty.powf(0.75));
-            let row = (py * self.w + left) as usize;
-            for dx in 0..(right - left) as usize {
-                let u = (left as f32 + dx as f32 + 0.5) / s;
-                let rx = (u - x - w * 0.5).abs() - w * 0.5 + r;
-                let ry = (v - y - h * 0.5).abs() - h * 0.5 + r;
-                let d = if rx > 0. && ry > 0. {
-                    (rx * rx + ry * ry).sqrt()
-                } else {
-                    rx.max(ry)
-                };
-                let outer = ((r - d) * s + 0.5).clamp(0., 1.);
-                if outer <= 0. {
-                    continue;
-                }
-                let inner = ((r - 1.1 - d) * s + 0.5).clamp(0., 1.);
-                px[row + dx] = mix(px[row + dx], mix(brow, frow, inner), outer);
-            }
-        }
+    fn card(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: u32, border: u32) {
+        self.rect(x, y, w, h, r, border);
+        self.rect(x + 1., y + 1., w - 2., h - 2., (r - 1.).max(0.), fill);
     }
     fn draw(&mut self, dc: HDC) {
         unsafe {
@@ -666,91 +608,89 @@ impl Ui {
             px.copy_from_slice(&self.bg);
         }
         if self.hot == Hit::Close {
-            self.rect(375., 11., 32., 32., 9., 0xc43b57);
+            self.rect(374., 0., 46., 36., 0., STATUS_ERR_FILL);
         }
         let close_col = if self.stage == Stage::Installing {
-            0x455265
+            SUBTLE
         } else {
             TEXT
         };
-        self.line((386., 22.), (396., 32.), 1.45, close_col);
-        self.line((386., 32.), (396., 22.), 1.45, close_col);
+        self.line((392., 13.), (402., 23.), 1.35, close_col);
+        self.line((392., 23.), (402., 13.), 1.35, close_col);
 
-        // Frosted icon badge
-        self.glass_card(174., 66., 72., 72., 20., 0x152732, 0x0d1722, 0x3ba89a, 0x182b37);
+        // Flat action card (16..404, y = 212..328, r = 8)
+        self.card(16., 212., 388., 116., 8., BG_CARD, BORDER_CARD);
 
-        // Frosted action Bento card
-        self.glass_card(24., 214., 372., 116., 18., 0x141b28, 0x0e131e, 0x2b374d, 0x161d2a);
-
-        let (bt, bb) = if self.stage == Stage::Installing {
-            (0x1f4843, 0x153533)
+        let (bfill, bbd) = if self.stage == Stage::Installing {
+            (BG_CTRL_DIS, BORDER_CARD)
         } else if self.hot == Hit::Btn {
-            (0x88ffe0, 0x4bf0c4)
+            (ACCENT_HOT, ACCENT_HOT)
         } else {
-            (0x69fad0, 0x35e0b3)
+            (ACCENT, ACCENT)
         };
-        self.glass_card(40., 230., 340., 52., 13., bt, bb, bt, bb);
+        self.card(32., 228., 356., 48., 6., bfill, bbd);
 
         if !self.logo.is_null() {
             unsafe {
                 DrawIconEx(
                     self.dc,
-                    self.px(180),
+                    self.px(182),
                     self.px(72),
                     self.logo,
-                    self.px(60),
-                    self.px(60),
+                    self.px(56),
+                    self.px(56),
                     0,
                     null_mut(),
                     DI_NORMAL,
                 );
             }
         }
-        self.text_align("Установка RobRoute", (22, 10, 240, 32), 13, 600, MUTE, DT_LEFT);
+        self.text_align("Установка", (16, 0, 240, 48), 14, 600, TEXT, DT_LEFT);
         self.text(
             &format!("RobRoute {}", env!("CARGO_PKG_VERSION")),
-            (24, 148, 372, 30),
-            22,
-            700,
+            (16, 140, 388, 30),
+            21,
+            600,
             TEXT,
         );
         let sub = match self.stage {
-            Stage::Ready => "Игровой маршрут для Windows 11  ·  1 клик",
-            Stage::Installing => "Распаковываем и проверяем файлы…",
-            Stage::Done => "Готово! Ярлык создан на рабочем столе",
+            Stage::Ready => "Игровой маршрут для Windows 11",
+            Stage::Installing => "Установка файлов…",
+            Stage::Done => "Установлено. Ярлык создан на рабочем столе",
             Stage::Failed => "Ошибка установки",
         };
         self.text(
             sub,
-            (24, 180, 372, 22),
+            (16, 174, 388, 22),
             13,
             400,
             match self.stage {
-                Stage::Done | Stage::Installing => MINT,
-                Stage::Failed => GOLD,
+                Stage::Done => STATUS_OK,
+                Stage::Installing => MUTE,
+                Stage::Failed => STATUS_WARN,
                 Stage::Ready => MUTE,
             },
         );
         let btn_txt = match self.stage {
-            Stage::Ready => "Установить RobRoute",
-            Stage::Installing => "Устанавливаем…",
-            Stage::Done => "Запустить RobRoute",
+            Stage::Ready => "Установить",
+            Stage::Installing => "Установка…",
+            Stage::Done => "Открыть",
             Stage::Failed => "Повторить",
         };
         let btn_fg = if self.stage == Stage::Installing {
-            MINT
+            SUBTLE
         } else {
-            DARK
+            INK_ACCENT
         };
-        self.text(btn_txt, (40, 230, 340, 52), 15, 600, btn_fg);
+        self.text(btn_txt, (32, 228, 356, 48), 14, 600, btn_fg);
         let st = self.status.clone();
-        self.text(&st, (36, 294, 348, 22), 11, 400, MUTE);
-        self.text(
-            "Удалить можно через «Установленные приложения»",
-            (24, 348, 372, 20),
+        self.text_align(
+            &st,
+            (32, 290, 356, 22),
             11,
             400,
-            SUBTLE,
+            MUTE,
+            DT_CENTER | DT_PATH_ELLIPSIS,
         );
         unsafe {
             BitBlt(dc, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
@@ -772,7 +712,7 @@ unsafe fn trigger_primary(hwnd: HWND) {
             return (None, false);
         }
         u.stage = Stage::Installing;
-        u.status = "Копируем файлы и проверяем SHA-256…".into();
+        u.status = "Проверка файлов…".into();
         u.hot = Hit::None;
         (None, true)
     });
@@ -904,7 +844,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     let ly = u.logical((l >> 16) as i16 as i32);
                     (u.hit(lx, ly), ly)
                 });
-                if target == Hit::None && ly < 52 {
+                if target == Hit::None && ly < 48 {
                     return DefWindowProcW(
                         hwnd,
                         WM_NCLBUTTONDOWN,
@@ -1034,7 +974,7 @@ fn main() -> ExitCode {
             inst,
             null(),
         );
-        for (attr, val) in [(33, 2u32), (20, 1), (34, 0x443329)] {
+        for (attr, val) in [(33, 2u32), (20, 1), (34, 0x323232)] {
             DwmSetWindowAttribute(hwnd, attr, (&val as *const u32).cast(), 4);
         }
         ShowWindow(hwnd, SW_SHOWNORMAL);
