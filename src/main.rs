@@ -148,11 +148,13 @@ fn run() -> io::Result<()> {
         } else {
             println!("Маскировка v4: пропуск (нет активированного cloak_psk)");
         }
+        let vps_rtt = vpn::ping_server(&srv);
         let direct_eu = check::direct_ping(check::EU_BENCH);
         let vps_eu = vpn::ping_via_temp(&srv, srv.cloak_psk.is_some(), check::EU_BENCH)
             .ok()
             .map(|v| v.0);
         let fmt = |v: Option<u64>| v.map(|n| format!("{n} мс")).unwrap_or_else(|| "—".into());
+        println!("Сервер VPS (1x RTT)      ·  {}", fmt(vps_rtt));
         println!(
             "Европа (178.107.12.194)  ·  напрямую {}  ·  через VPS {}",
             fmt(direct_eu),

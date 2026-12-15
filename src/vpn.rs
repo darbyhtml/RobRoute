@@ -31,7 +31,7 @@ use windows_sys::Win32::{
 };
 
 const DUP_MAX_WG: usize = 512;
-const DUP_DELAY: Duration = Duration::from_millis(2);
+const DUP_DELAY: Duration = Duration::from_millis(8);
 const UDP_SOCK_BUF: i32 = 2 * 1024 * 1024;
 const SOL_SOCKET: i32 = 0xffff;
 const SO_SNDBUF: i32 = 0x1001;
@@ -384,13 +384,12 @@ pub fn verify(s: &Arc<Vpn>, mut data: impl FnMut(&mut [u8]) + Send + 'static) ->
     ))
 }
 
-pub fn ping_via_temp(server: &Server, use_cloak: bool, dst: [u8; 4]) -> io::Result<(u64, bool)> {
+fn ping_via_mode(server: &Server, cloaked: bool, dst: [u8; 4]) -> io::Result<u64> {
     let tag_base = OsRng.next_u32();
     let (tx, rx) = mpsc::channel();
-    let mut cloaked = use_cloak && server.cloak_port != 0 && server.cloak_psk.is_some();
     let s = Vpn::connect(server, cloaked, false)?;
     let tx_clone = tx.clone();
-    let verified = verify(&s, move |p| {
+    verify(&s, move |p| {
         if p.len() == 36
             && p[9] == 1
             && p[20] == 0
@@ -401,29 +400,7 @@ pub fn ping_via_temp(server: &Server, use_cloak: bool, dst: [u8; 4]) -> io::Resu
             let tag = u32::from_be_bytes([p[24], p[25], p[26], p[27]]);
             let _ = tx_clone.send(tag);
         }
-    });
-    let s = if verified.is_ok() {
-        s
-    } else if !cloaked && server.cloak_port != 0 && server.cloak_psk.is_some() {
-        cloaked = true;
-        let s2 = Vpn::connect(server, true, false)?;
-        let tx2 = tx.clone();
-        verify(&s2, move |p| {
-            if p.len() == 36
-                && p[9] == 1
-                && p[20] == 0
-                && p[12..16] == dst
-                && p[16..20] == packet::local_ip()
-                && &p[28..] == b"RobRoute"
-            {
-                let tag = u32::from_be_bytes([p[24], p[25], p[26], p[27]]);
-                let _ = tx2.send(tag);
-            }
-        })?;
-        s2
-    } else {
-        return Err(verified.unwrap_err());
-    };
+    })?;
     let mut out = [0; 512];
     let mut samples = Vec::with_capacity(3);
     for i in 0..3u32 {
@@ -448,7 +425,32 @@ pub fn ping_via_temp(server: &Server, use_cloak: bool, dst: [u8; 4]) -> io::Resu
         return Err(io::Error::other("Нет ответа от игрового сервера через VPS"));
     }
     samples.sort_unstable();
-    Ok((samples[samples.len() / 2], cloaked))
+    Ok(samples[samples.len() / 2])
+}
+
+pub fn ping_via_temp(server: &Server, use_cloak: bool, dst: [u8; 4]) -> io::Result<(u64, bool)> {
+    let can_cloak = server.cloak_port != 0 && server.cloak_psk.is_some();
+    let primary_cloak = use_cloak && can_cloak;
+    match ping_via_mode(server, primary_cloak, dst) {
+        Ok(ms) => Ok((ms, primary_cloak)),
+        Err(first_err) if can_cloak => {
+            let fallback_cloak = !primary_cloak;
+            match ping_via_mode(server, fallback_cloak, dst) {
+                Ok(ms) => Ok((ms, fallback_cloak)),
+                Err(_) => Err(first_err),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Measures true 1x RTT (median of 3 warm ICMP probes to `packet::GW`) after handshake warmup.
+/// Avoids the ~2x RTT inflation of timing a cold WireGuard handshake in `verify()`.
+pub fn ping_server(server: &Server) -> Option<u64> {
+    let prefer_cloak = server.cloak_port != 0 && server.cloak_psk.is_some();
+    ping_via_temp(server, prefer_cloak, packet::GW)
+        .ok()
+        .map(|(ms, _)| ms)
 }
 
 #[test]

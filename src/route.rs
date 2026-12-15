@@ -36,6 +36,8 @@ const PROBE_WINDOW: usize = 30;
 
 #[derive(Default)]
 struct ProbeStats {
+    // Four completed measurements, oldest first. Only timing, no addresses or payload.
+    recent: [u64; 4],
     pending: Option<(u32, Instant)>,
     missed_streak: u8,
     // Ring buffer of last PROBE_WINDOW probe outcomes: None = lost, Some(rtt_ms) = ok
@@ -45,6 +47,9 @@ struct ProbeStats {
 }
 impl ProbeStats {
     fn record(&mut self, sample: Option<u16>) -> (u64, u64) {
+        let tick = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        self.recent.rotate_left(1);
+        self.recent[3] = (tick << 16) | u64::from(sample.unwrap_or(0));
         self.history[self.cursor] = sample;
         self.cursor = (self.cursor + 1) % PROBE_WINDOW;
         if self.count < PROBE_WINDOW {
@@ -116,6 +121,12 @@ pub struct Route {
     pub loss_pct: AtomicU64,
 }
 impl Route {
+    pub fn server_ip(&self) -> Option<std::net::Ipv4Addr> {
+        self.vpn.get()?.upgrade().map(|v| v.server_ip)
+    }
+    pub fn recent_rtt(&self) -> Option<[u64; 4]> {
+        self.probe.try_lock().ok().map(|p| p.recent)
+    }
     pub fn history(&self) -> ([u16; PROBE_WINDOW], usize) {
         let p = self.probe.lock().unwrap();
         let mut out = [0u16; PROBE_WINDOW];
@@ -207,8 +218,8 @@ impl Route {
                 self.latency.store(rtt, Relaxed);
                 self.jitter.store(jitter, Relaxed);
                 self.loss_pct.store(loss, Relaxed);
+                return;
             }
-            return;
         }
         if p.len() == 36
             && p[9] == 1
@@ -614,7 +625,23 @@ fn tunnel_metrics_jitter_and_loss() {
     let mut s = ProbeStats::default();
     assert_eq!(s.record(Some(40)), (0, 0));
     assert_eq!(s.record(Some(42)), (2, 0));
+    assert_eq!(s.recent.map(|v| v as u16), [0, 0, 40, 42]);
     assert_eq!(s.record(Some(40)), (2, 0));
     assert_eq!(s.record(None), (2, 25)); // 1 lost out of 4 = 25%
+    assert_eq!(s.recent.map(|v| v as u16), [40, 42, 40, 0]);
     assert_eq!(s.record(Some(40)), (1, 20)); // diffs: 2, 2, 0 -> avg 4/3 = 1, 1/5 = 20%
+}
+#[test]
+fn gw_bench_echo_reaches_bench_when_not_periodic_probe() {
+    let r = Route::default();
+    let tag: u32 = 0x1234_5678;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    *r.bench.lock().unwrap() = Some((tag, packet::GW, Instant::now(), tx));
+    let mut reply = packet::icmp_echo(packet::GW, tag);
+    // Flip into an ICMP Echo Reply from GW -> local_ip
+    reply[12..16].copy_from_slice(&packet::GW);
+    reply[16..20].copy_from_slice(&packet::local_ip());
+    reply[20] = 0;
+    r.incoming(&mut reply);
+    assert!(rx.try_recv().is_ok(), "GW bench echo should not be swallowed by periodic probe path");
 }

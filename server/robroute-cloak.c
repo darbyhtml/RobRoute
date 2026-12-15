@@ -1,8 +1,8 @@
 /*
- * robroute-cloak v4.1 (Low-Latency Zero-Frag Gaming Edition):
+ * robroute-cloak v4.2 (Low-Latency Zero-Frag Gaming Edition):
  * - epoll + O_NONBLOCK batch drain (up to 64 pkts/tick, ~80% less CPU than v3)
  * - 256 client slots + O(1) hash table + per-IP limit (max 8 slots/IP against slot exhaustion DoS)
- * - 2048-slot 2ms paced Packet Redundancy ("Анти-потери") ring + always-protected WG handshakes
+ * - 2048-slot 8ms burst-spaced Packet Redundancy ("Анти-потери") ring + always-protected WG handshakes
  * - Zero-fragmentation padding cap (<= 1392B UDP payload / <= 1420B outer IP) + IP_PMTUDISC_DONT
  * - Secret per-VPS cloak_psk + 8-byte SipHash-2-4 MAC verified BEFORE client slot allocation
  * - Fast userspace xoshiro256++ PRNG seeded once from /dev/urandom (0 syscalls/pkt)
@@ -28,7 +28,7 @@
 #define CLIENT_IDLE_MS 180000ULL
 #define DUP_MAX_WG 512
 #define DUP_RING 2048
-#define DUP_DELAY_MS 2
+#define DUP_DELAY_MS 8
 #define DUP_BURST 64
 #define DUP_REFILL_MS 2 /* ~500 dup pkts/sec cap per client so upload ACK storms cannot starve DUP_RING */
 #define MAX_EVENTS 64

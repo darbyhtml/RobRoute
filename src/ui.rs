@@ -33,6 +33,23 @@ const WIDTH: i32 = 420;
 const HEIGHT: i32 = 610;
 const ADMIN_PER_PAGE: usize = 3;
 const CLASS_NAME: &str = "RobRoute.Session";
+
+// Local, read-only status for GameLens. One integer per window property,
+// never a pointer. No disk log, extra packets or access to the game.
+#[cfg(target_pointer_width = "64")]
+fn publish_rtt(hwnd: HWND, values: [u64; 4]) {
+    use windows_sys::core::w;
+    let keys = [w!("RobRoute.RTT1.0"), w!("RobRoute.RTT1.1"),
+                w!("RobRoute.RTT1.2"), w!("RobRoute.RTT1.3")];
+    for (key, value) in keys.into_iter().zip(values) {
+        // SAFETY: hwnd belongs to this window procedure. Keys are static.
+        unsafe {
+            if GetPropW(hwnd, key) as u64 == value { continue; }
+            if value == 0 { RemovePropW(hwnd, key); }
+            else { SetPropW(hwnd, key, value as HANDLE); }
+        }
+    }
+}
 const VPN_WARNING: &str = "Обнаружен другой VPN. Отключите его.";
 const STEAM_ICON: &str =
     r"C:\Program Files (x86)\Steam\steam\games\6925066dc70cf9453455a8c1db9539521a116f63.ico";
@@ -1046,19 +1063,9 @@ fn pick_best_server(
     for srv in list.iter().cloned() {
         let tx = tx.clone();
         thread::spawn(move || {
-            let start = Instant::now();
-            let ok = vpn::Vpn::connect(&srv, prefer_cloak, redundancy)
-                .and_then(|v| vpn::verify(&v, |_| {}))
-                .or_else(|_| {
-                    if !prefer_cloak && !redundancy && srv.cloak_port != 0 && srv.cloak_psk.is_some()
-                    {
-                        vpn::Vpn::connect(&srv, true, false).and_then(|v| vpn::verify(&v, |_| {}))
-                    } else {
-                        Err(io::Error::other("unreachable"))
-                    }
-                });
-            if ok.is_ok() {
-                let _ = tx.send((srv, start.elapsed().as_millis()));
+            let prefer = (prefer_cloak || redundancy) && srv.cloak_port != 0 && srv.cloak_psk.is_some();
+            if let Ok((ms, _)) = vpn::ping_via_temp(&srv, prefer, packet::GW) {
+                let _ = tx.send((srv, ms as u128));
             }
         });
     }
@@ -1500,25 +1507,26 @@ impl App {
         self.ping_servers_left = count;
         let (tx, rx) = mpsc::channel();
         self.ping_servers_rx = Some(rx);
+        let active_route = self.session.as_ref().map(|s| s.st.clone());
+        let active_ip = active_route.as_ref().and_then(|st| st.server_ip());
         for (idx, srv) in self.v.servers.iter().take(count).cloned().enumerate() {
             let tx = tx.clone();
+            let active = if active_ip == Some(srv.ip) {
+                active_route.clone()
+            } else {
+                None
+            };
             thread::spawn(move || {
-                // Probe via real WireGuard/Cloak handshake first (~80ms even when VPS blocks public ICMP!).
-                let rtt = vpn::Vpn::connect(&srv, srv.cloak_psk.is_some(), false)
-                    .and_then(|v| vpn::verify(&v, |_| {}))
-                    .ok()
-                    .map(|ms| (ms as u64).max(1))
-                    .or_else(|| {
-                        if srv.cloak_psk.is_some() {
-                            vpn::Vpn::connect(&srv, false, false)
-                                .and_then(|v| vpn::verify(&v, |_| {}))
-                                .ok()
-                                .map(|ms| (ms as u64).max(1))
-                        } else {
-                            None
-                        }
+                // If already connected to this server, NEVER open a second WG handshake (it would hijack the live session!).
+                // Measure true 1x RTT through the active tunnel or via warm 3-probe median when disconnected.
+                let rtt = if let Some(st) = active {
+                    st.ping_target(packet::GW).or_else(|| {
+                        let ms = st.latency.load(Relaxed);
+                        (1..10_000).contains(&ms).then_some(ms)
                     })
-                    .or_else(|| check::direct_ping(srv.ip.octets()));
+                } else {
+                    vpn::ping_server(&srv).or_else(|| check::direct_ping(srv.ip.octets()))
+                };
                 let _ = tx.send((idx, rtt.unwrap_or(u64::MAX)));
                 wake_ui();
             });
@@ -2736,6 +2744,13 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
                 let (action, dirty, has_toasts) = app(|a| {
                     let (action, dirty) = a.tick(visible);
+                    #[cfg(target_pointer_width = "64")]
+                    if let Some(values) = match a.session.as_ref() {
+                        Some(s) if a.v.mode == Mode::Running => s.st.recent_rtt(),
+                        _ => Some([0; 4]),
+                    } {
+                        publish_rtt(hwnd, values);
+                    }
                     (action, dirty, !a.toasts.is_empty())
                 });
                 if action != Action::None || dirty || has_toasts {
@@ -3139,6 +3154,8 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 0
             }
             WM_DESTROY => {
+                #[cfg(target_pointer_width = "64")]
+                publish_rtt(hwnd, [0; 4]);
                 MAIN_HWND.store(0, Relaxed);
                 ANIM_RUNNING.store(false, Relaxed);
                 KillTimer(hwnd, TIMER_LOGIC);
@@ -3491,6 +3508,25 @@ fn routing_locked_while_busy() {
     v.page(Page::Games);
     assert_eq!(v.hit(100, 94), Item::GamePick(0));
     assert_eq!(v.hit(100, v.games_browse_y() + 30), Item::Browse);
+}
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn rtt_window_properties_survive_full_width_and_clear() {
+    use windows_sys::core::w;
+    // Test only our own hidden, short-lived window, without a VPN session.
+    unsafe {
+        let hwnd = CreateWindowExW(0, w!("STATIC"), w!(""), 0, 0, 0, 1, 1,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+        assert!(!hwnd.is_null());
+        let sample = (123456789u64 << 16) | 41;
+        publish_rtt(hwnd, [sample, 0, 0, sample + 1]);
+        let first = GetPropW(hwnd, w!("RobRoute.RTT1.0")) as u64;
+        let last = GetPropW(hwnd, w!("RobRoute.RTT1.3")) as u64;
+        publish_rtt(hwnd, [0; 4]);
+        let cleared = GetPropW(hwnd, w!("RobRoute.RTT1.0")).is_null();
+        DestroyWindow(hwnd);
+        assert_eq!((first, last, cleared), (sample, sample + 1, true));
+    }
 }
 #[test]
 fn activity_and_server_ping_are_distinct() {
