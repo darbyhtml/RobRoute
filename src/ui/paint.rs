@@ -2758,5 +2758,30 @@ fn native_frames_and_controls() {
         v.code_input = "ROB-7X9K-M2Q4".into();
         c.draw(&v);
         preview(&mut c, "activate", dpi);
+
+        // Friend (non-admin) Settings view: 4-tab dock, expiring-soon tag, split ChangeKey action
+        v.is_admin = false;
+        v.profile_code = "ROB-7X9K-M2Q4".into();
+        v.profile_label = "Дима".into();
+        v.days_left = 2;
+        v.page(Page::Settings);
+        assert_eq!(v.dock_count(), 4);
+        assert_eq!(v.hit(100, 480), Item::CopyDiag);
+        assert_eq!(v.hit(300, 480), Item::ChangeKey);
+        c.draw(&v);
+        preview(&mut c, "friend-settings", dpi);
+
+        // Home with Update pill
+        v.page(Page::Home);
+        v.update = Some(updater::ReleaseInfo {
+            version: "2.3.0".into(),
+            size: 720_000,
+            sha256: "0".repeat(64),
+            sig: "0".repeat(128),
+            notes: String::new(),
+        });
+        assert_eq!(v.hit(220, 24), Item::UpdateBanner);
+        c.draw(&v);
+        preview(&mut c, "home-update", dpi);
     }
 }

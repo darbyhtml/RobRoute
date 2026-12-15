@@ -142,6 +142,12 @@ impl Route {
             wg.set_redundancy(on);
         }
     }
+    pub fn rescued(&self) -> u64 {
+        self.vpn
+            .get()
+            .and_then(Weak::upgrade)
+            .map_or(0, |wg| wg.rescued())
+    }
     pub fn finished(&self) -> bool {
         self.finished.load(Acquire)
     }
@@ -285,7 +291,7 @@ impl Route {
         // UDP ownership depends on local (ip, port), not remote peer; caching per socket cuts GetExtendedUdpTable calls.
         let mut udp_sockets: HashMap<([u8; 4], u16), (bool, Instant)> = HashMap::new();
         let mut pids: HashMap<u32, (bool, Instant)> = HashMap::new();
-        let mut known_out: HashMap<Flow, Instant> = HashMap::new();
+        let mut known_out: HashMap<Flow, ([u8; 4], Instant)> = HashMap::new();
         let mut table = Vec::new();
         let mut sweep = Instant::now();
         loop {
@@ -314,11 +320,11 @@ impl Route {
                 continue;
             };
             let now = Instant::now();
-            if now.saturating_duration_since(sweep).as_secs() >= 2 {
+            if now.saturating_duration_since(sweep).as_secs() >= 10 {
                 cache.retain(|_, (_, t)| *t > now);
                 udp_sockets.retain(|_, (_, t)| *t > now);
                 pids.retain(|_, (_, t)| *t > now);
-                known_out.retain(|_, t| now.saturating_duration_since(*t).as_secs() < 180);
+                known_out.retain(|_, (_, t)| now.saturating_duration_since(*t).as_secs() < 210);
                 self.inbound
                     .lock()
                     .unwrap()
@@ -328,9 +334,12 @@ impl Route {
             // Never route an unrecognized owner, a shared UDP endpoint or a helper by name.
             let syn = f.proto == 6 && p[(p[0] as usize & 15) * 4 + 13] & 2 != 0;
             let selected = if f.proto == 17
-                && let Some(&(game, till)) = udp_sockets.get(&(f.local, f.port))
-                && till > now
+                && let Some(&mut (game, ref mut till)) = udp_sockets.get_mut(&(f.local, f.port))
+                && *till > now
             {
+                if game && till.saturating_duration_since(now) < Duration::from_secs(5) {
+                    *till = now + Duration::from_secs(15);
+                }
                 game
             } else if let Some((game, till)) = cache.get(&f)
                 && *till > now
@@ -338,17 +347,19 @@ impl Route {
             {
                 *game
             } else if f.proto == 6 && !syn {
-                // Existing TCP connections keep their original path until the next SYN.
-                let game = self
-                    .inbound
-                    .lock()
-                    .unwrap()
+                // Existing TCP connections keep their original path without locking self.inbound!
+                let game = known_out
                     .get(&f.translated())
                     .is_some_and(|v| v.0 == f.local);
                 if cache.len() > 8192 {
                     cache.clear();
                 }
-                cache.insert(f, (game, now + Duration::from_millis(2500)));
+                let ttl = if game {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(4)
+                };
+                cache.insert(f, (game, now + ttl));
                 game
             } else {
                 let pid = owners::owner(f, &mut table).unwrap_or(0);
@@ -363,7 +374,12 @@ impl Route {
                     if pids.len() > 1024 {
                         pids.clear();
                     }
-                    pids.insert(pid, (matched, now + Duration::from_secs(2)));
+                    let pid_ttl = if matched {
+                        Duration::from_secs(10)
+                    } else {
+                        Duration::from_secs(3)
+                    };
+                    pids.insert(pid, (matched, now + pid_ttl));
                     matched
                 };
                 if game {
@@ -374,12 +390,22 @@ impl Route {
                         if udp_sockets.len() > 4096 {
                             udp_sockets.clear();
                         }
-                        udp_sockets.insert((f.local, f.port), (game, now + Duration::from_millis(2500)));
+                        let udp_ttl = if game {
+                            Duration::from_secs(15)
+                        } else {
+                            Duration::from_secs(4)
+                        };
+                        udp_sockets.insert((f.local, f.port), (game, now + udp_ttl));
                     } else {
                         if cache.len() > 8192 {
                             cache.clear();
                         }
-                        cache.insert(f, (game, now + Duration::from_millis(3000)));
+                        let tcp_ttl = if game {
+                            Duration::from_secs(10)
+                        } else {
+                            Duration::from_secs(4)
+                        };
+                        cache.insert(f, (game, now + tcp_ttl));
                     }
                 }
                 if !game && (pid != 0 || syn) && known_out.remove(&f.translated()).is_some() {
@@ -418,7 +444,9 @@ impl Route {
             }
             let key = f.translated();
             let need_insert = match known_out.get(&key) {
-                Some(&ts) => now.saturating_duration_since(ts).as_secs() >= 30,
+                Some(&(orig_local, ts)) => {
+                    orig_local != f.local || now.saturating_duration_since(ts).as_secs() >= 30
+                }
                 None => true,
             };
             if need_insert {
@@ -428,7 +456,7 @@ impl Route {
                     continue;
                 }
                 map.insert(key, (f.local, addr, now));
-                known_out.insert(key, now);
+                known_out.insert(key, (f.local, now));
             }
             packet::rewrite(p, true, packet::local_ip());
             if vpn.send(p, &mut enc).is_ok() {

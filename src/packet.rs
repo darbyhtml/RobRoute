@@ -125,8 +125,8 @@ pub fn rewrite(p: &mut [u8], out: bool, address: [u8; 4]) {
             if len < 2 || i + len > end {
                 break;
             }
-            if p[i] == 2 && len == 4 && u16::from_be_bytes([p[i + 2], p[i + 3]]) > 1300 {
-                p[i + 2..i + 4].copy_from_slice(&1300u16.to_be_bytes());
+            if p[i] == 2 && len == 4 && u16::from_be_bytes([p[i + 2], p[i + 3]]) > 1260 {
+                p[i + 2..i + 4].copy_from_slice(&1260u16.to_be_bytes());
             }
             i += len;
         }

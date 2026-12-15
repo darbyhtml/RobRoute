@@ -141,7 +141,7 @@ fn tcp_mss_and_checksums() {
     assert!(Flow::from(&p, true).unwrap().public());
     rewrite(&mut p, true, LOCAL);
     valid(&p);
-    assert_eq!(&p[42..], &1300u16.to_be_bytes());
+    assert_eq!(&p[42..], &1260u16.to_be_bytes());
     p[32] = 0xf0;
     assert!(Flow::from(&p, true).is_none());
 }

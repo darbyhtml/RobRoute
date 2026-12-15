@@ -58,15 +58,21 @@ impl Xoshiro256 {
     }
 }
 
-/// 1024-packet sliding-window bitset deduplicator (128 bytes).
+/// 1024-packet sliding-window bitset deduplicator (128 bytes) + out-of-order recovery counter.
 #[derive(Default)]
 pub struct DedupWindow {
     max_seq: u32,
     bits: [u64; 16],
     init: bool,
+    rescued: u64,
+    dups: u64,
 }
 
 impl DedupWindow {
+    pub fn rescued(&self) -> u64 {
+        self.rescued
+    }
+
     pub fn accept(&mut self, seq: u32) -> bool {
         if !self.init {
             self.init = true;
@@ -99,9 +105,13 @@ impl DedupWindow {
         let idx = (seq & 1023) as usize;
         let mask = 1u64 << (idx & 63);
         if self.bits[idx >> 6] & mask != 0 {
+            self.dups = self.dups.saturating_add(1);
             return false;
         }
         self.bits[idx >> 6] |= mask;
+        if diff < 0 {
+            self.rescued = self.rescued.saturating_add(1);
+        }
         true
     }
 
@@ -258,8 +268,8 @@ impl Cloak {
         } else {
             rnd[0] as usize % 12
         };
-        if HDR + wg.len() + pad > 1456 {
-            pad = 1456usize.saturating_sub(HDR + wg.len());
+        if HDR + wg.len() + pad > 1392 {
+            pad = 1392usize.saturating_sub(HDR + wg.len());
         }
         let total = HDR + wg.len() + pad;
         if total > out.len() {
@@ -364,10 +374,19 @@ fn cloak_v4_mac_auth_dedup_and_recovery() {
     assert!(cloak.unwrap_v4(&mut rx2, &mut dedup).is_none());
 
     // Out-of-order recovery (101 copy1 lost, 102 arrives, 101 copy2 recovers!)
+    assert_eq!(dedup.rescued(), 0);
     let mut p102 = cloak.wrap_v4(&wg, 102, true, &mut w1).unwrap().to_vec();
     assert!(cloak.unwrap_v4(&mut p102, &mut dedup).is_some());
     let mut p101 = cloak.wrap_v4(&wg, 101, true, &mut w2).unwrap().to_vec();
     assert_eq!(cloak.unwrap_v4(&mut p101, &mut dedup).unwrap(), wg.as_slice());
+    assert_eq!(dedup.rescued(), 1);
+
+    // Zero-fragmentation cap: a 1360-byte WireGuard packet stays <= 1392B UDP payload (<= 1420B outer IP).
+    let mut big_wg = vec![0u8; 1360];
+    big_wg[0] = 4;
+    let mut wbig = vec![0u8; 2048];
+    let wrapped_big = cloak.wrap_v4(&big_wg, 103, false, &mut wbig).unwrap();
+    assert!(wrapped_big.len() <= 1392, "outer payload too large: {}", wrapped_big.len());
 
     // Wrong PSK rejected cleanly.
     let other = Cloak::from_psk([0x99u8; 32]);

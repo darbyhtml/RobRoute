@@ -1,11 +1,12 @@
 /*
- * robroute-cloak v4 (50-Friend Production Edition):
+ * robroute-cloak v4.1 (Low-Latency Zero-Frag Gaming Edition):
  * - epoll + O_NONBLOCK batch drain (up to 64 pkts/tick, ~80% less CPU than v3)
  * - 256 client slots + O(1) hash table + per-IP limit (max 8 slots/IP against slot exhaustion DoS)
- * - 2048-slot 2ms paced Packet Redundancy ("Анти-потери") ring
+ * - 2048-slot 2ms paced Packet Redundancy ("Анти-потери") ring + always-protected WG handshakes
+ * - Zero-fragmentation padding cap (<= 1392B UDP payload / <= 1420B outer IP) + IP_PMTUDISC_DONT
  * - Secret per-VPS cloak_psk + 8-byte SipHash-2-4 MAC verified BEFORE client slot allocation
  * - Fast userspace xoshiro256++ PRNG seeded once from /dev/urandom (0 syscalls/pkt)
- * - Single-pass chacha8 block 0 in unwrap + DSCP EF QoS marking
+ * - Single-pass chacha8 block 0 in unwrap + DSCP EF QoS marking + 1 MB loopback WG buffers
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -289,8 +290,8 @@ static size_t wrap_packet_v4(
     fill_rand(rnd, sizeof(rnd));
     const size_t hdr_len = 23u;
     size_t pad = (wg_len <= 160) ? (16u + (rnd[0] % 48u)) : (size_t)(rnd[0] % 12u);
-    if (hdr_len + wg_len + pad > 1456u) {
-        pad = (hdr_len + wg_len < 1456u) ? (1456u - hdr_len - wg_len) : 0u;
+    if (hdr_len + wg_len + pad > 1392u) {
+        pad = (hdr_len + wg_len < 1392u) ? (1392u - hdr_len - wg_len) : 0u;
     }
     out[0] = (uint8_t)(0x40u | (rnd[1] & 0x3fu));
     memcpy(out + 1, rnd + 2, 8);
@@ -421,7 +422,7 @@ static int open_wg_sock(int wg_port) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
     set_nonblock(fd);
-    int sz = 128 * 1024;
+    int sz = 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
     struct sockaddr_in addr;
@@ -548,6 +549,10 @@ int main(int argc, char **argv) {
     setsockopt(ext_fd, SOL_SOCKET, SO_SNDBUF, &rcvbuf, sizeof(rcvbuf));
     int tos = 0xb8;
     setsockopt(ext_fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#ifdef IP_MTU_DISCOVER
+    int pmtu = IP_PMTUDISC_DONT;
+    setsockopt(ext_fd, IPPROTO_IP, IP_MTU_DISCOVER, &pmtu, sizeof(pmtu));
+#endif
 
     struct sockaddr_in ext_addr;
     memset(&ext_addr, 0, sizeof(ext_addr));
@@ -629,7 +634,8 @@ int main(int argc, char **argv) {
                     size_t wlen = wrap_packet_v4(enc_key, mac_key, buf, (size_t)n, seq, out);
                     (void)sendto(ext_fd, out, wlen, 0,
                                  (struct sockaddr *)&slots[idx].ext_addr, sizeof(slots[idx].ext_addr));
-                    if (slots[idx].want_dup && (size_t)n <= DUP_MAX_WG) {
+                    int is_handshake = ((size_t)n <= 160u && buf[0] >= 1u && buf[0] <= 3u);
+                    if ((is_handshake || slots[idx].want_dup) && (size_t)n <= DUP_MAX_WG) {
                         size_t wlen2 = wrap_packet_v4(enc_key, mac_key, buf, (size_t)n, seq, out);
                         if (wlen2 <= sizeof(dup_q[0].data)) {
                             if (dup_count == DUP_RING) {

@@ -35,7 +35,7 @@ trap 'rm -f -- "$temp"' EXIT
 echo '[Interface]'
 echo 'Address = 10.77.246.1/24'
 echo 'ListenPort = 51843'
-echo 'MTU = 1380'
+echo 'MTU = 1320'
 printf 'PrivateKey = '
 wg genkey
 cat <<EOF

@@ -924,6 +924,7 @@ pub fn build_diagnostics(
     loss: u64,
     sent: u64,
     recv: u64,
+    rescued: u64,
 ) -> String {
     let masked = if code.len() >= 9 {
         format!("{}****", &code[..code.len() - 4])
@@ -937,7 +938,7 @@ pub fn build_diagnostics(
     };
     let mut out = format!(
         "RobRoute v{} | ключ: {masked} ({term}) | сервер: {server} | игра: {game}\n\
-         Статус: {mode_str} | пинг: {ping} мс ±{jitter} | потери: {loss}% | ↑{sent} ↓{recv}\n\
+         Статус: {mode_str} | пинг: {ping} мс ±{jitter} | потери: {loss}% | ↑{sent} ↓{recv} | спасено: {rescued}\n\
          Флаги: EU={} DPI={} Анти-потери={} Авто={}\n",
         env!("CARGO_PKG_VERSION"),
         (prefs & 8 != 0) as u8,

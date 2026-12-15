@@ -368,6 +368,7 @@ struct View {
     received: u64,
     direct: u64,
     lost: u64,
+    rescued: u64,
     ram: String,
     cloaked: bool,
     redundant: bool,
@@ -484,6 +485,7 @@ impl View {
             received: 0,
             direct: 0,
             lost: 0,
+            rescued: 0,
             ram: String::new(),
             cloaked: false,
             redundant: false,
@@ -622,6 +624,7 @@ impl View {
         self.received = 0;
         self.direct = 0;
         self.lost = 0;
+        self.rescued = 0;
         self.cloaked = false;
         self.redundant = false;
         self.history = [0; 30];
@@ -1658,6 +1661,7 @@ impl App {
                     self.v.loss_pct,
                     self.v.sent,
                     self.v.received,
+                    self.v.rescued,
                 );
                 return Action::CopyText(report, "Диагностика скопирована".into());
             }
@@ -2273,6 +2277,7 @@ impl App {
                 self.v.received = s.st.received.load(Relaxed);
                 self.v.direct = s.st.direct.load(Relaxed);
                 self.v.lost = s.st.dropped.load(Relaxed);
+                self.v.rescued = s.st.rescued();
                 if visible && matches!(self.v.page, Page::Home | Page::Settings) {
                     let (hist, hlen) = s.st.history();
                     if self.v.history_len != hlen || self.v.history != hist {

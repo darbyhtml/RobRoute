@@ -9,12 +9,14 @@ use boringtun::{
 };
 use rand_core::{OsRng, RngCore};
 use std::{
+    ffi::c_void,
     io,
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
-    ptr::null,
+    os::windows::io::AsRawSocket,
+    ptr::{null, null_mut},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc::{self, SyncSender},
     },
     thread,
@@ -30,6 +32,57 @@ use windows_sys::Win32::{
 
 const DUP_MAX_WG: usize = 512;
 const DUP_DELAY: Duration = Duration::from_millis(2);
+const UDP_SOCK_BUF: i32 = 2 * 1024 * 1024;
+const SOL_SOCKET: i32 = 0xffff;
+const SO_SNDBUF: i32 = 0x1001;
+const SO_RCVBUF: i32 = 0x1002;
+const IPPROTO_IP: i32 = 0;
+const IP_TOS: i32 = 3;
+const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    #[cfg(test)]
+    fn getsockopt(s: usize, level: i32, optname: i32, optval: *mut u8, optlen: *mut i32) -> i32;
+    fn WSAIoctl(
+        s: usize,
+        dw_io_control_code: u32,
+        lpv_in_buffer: *const c_void,
+        cb_in_buffer: u32,
+        lpv_out_buffer: *mut c_void,
+        cb_out_buffer: u32,
+        lpcb_bytes_returned: *mut u32,
+        lp_overlapped: *mut c_void,
+        lp_completion_routine: *const c_void,
+    ) -> i32;
+}
+
+/// Enlarges Windows UDP socket buffers (default 64 KB -> 2 MB), sets DSCP EF, and disables
+/// SIO_UDP_CONNRESET so ICMP Port Unreachable bursts never stall or poison recv().
+fn tune_udp_socket(sock: &UdpSocket) {
+    let raw = sock.as_raw_socket() as usize;
+    let buf = UDP_SOCK_BUF;
+    let tos: i32 = 0xb8;
+    let mut disable_reset: i32 = 0;
+    let mut bytes_ret: u32 = 0;
+    unsafe {
+        let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&buf as *const i32).cast(), 4);
+        let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, (&buf as *const i32).cast(), 4);
+        let _ = setsockopt(raw, IPPROTO_IP, IP_TOS, (&tos as *const i32).cast(), 4);
+        let _ = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&mut disable_reset as *mut i32).cast(),
+            4,
+            null_mut(),
+            0,
+            &mut bytes_ret,
+            null_mut(),
+            null(),
+        );
+    }
+}
 
 struct DupPacket {
     due: Instant,
@@ -56,6 +109,7 @@ pub struct Vpn {
     cloak: Option<Cloak>,
     tx_seq: AtomicU32,
     redundancy: AtomicBool,
+    rescued: AtomicU64,
     dup_tx: OnceLock<SyncSender<DupPacket>>,
     pub server_ip: Ipv4Addr,
 }
@@ -74,11 +128,12 @@ impl Vpn {
             server.wg_port
         };
         let sock = UdpSocket::bind("0.0.0.0:0")?;
+        tune_udp_socket(&sock);
         sock.connect(SocketAddrV4::new(server.ip, port))?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let cloak = if cloaked {
             let mut decoy_buf = [0u8; 200];
-            for _ in 0..3 {
+            for _ in 0..2 {
                 let _ = sock.send(Cloak::decoy(&mut decoy_buf));
             }
             Some(Cloak::from_psk(psk.unwrap()))
@@ -99,10 +154,11 @@ impl Vpn {
             cloak,
             tx_seq: AtomicU32::new(OsRng.next_u32()),
             redundancy: AtomicBool::new(cloaked && redundancy),
+            rescued: AtomicU64::new(0),
             dup_tx: OnceLock::new(),
             server_ip: server.ip,
         });
-        if cloaked && redundancy {
+        if cloaked {
             vpn.ensure_pacer();
         }
         Ok(vpn)
@@ -118,7 +174,7 @@ impl Vpn {
         let Ok(dup_sock) = self.sock.try_clone() else {
             return None;
         };
-        let (tx, rx) = mpsc::sync_channel::<DupPacket>(64);
+        let (tx, rx) = mpsc::sync_channel::<DupPacket>(256);
         if self.dup_tx.set(tx).is_ok() {
             thread::spawn(move || {
                 let timer = unsafe {
@@ -153,6 +209,10 @@ impl Vpn {
         self.cloak.is_some() && self.redundancy.load(Relaxed)
     }
 
+    pub fn rescued(&self) -> u64 {
+        self.rescued.load(Relaxed)
+    }
+
     pub fn set_redundancy(&self, on: bool) {
         if self.cloak.is_some() {
             if on {
@@ -170,10 +230,11 @@ impl Vpn {
             if let Some(pkt) = cloak.wrap_v4(frame, seq, want_dup, &mut wrapped) {
                 self.sock.send(pkt)?;
             }
-            if want_dup
+            let is_handshake = frame.len() <= 160 && matches!(frame.first(), Some(1..=3));
+            if (is_handshake || want_dup)
                 && frame.len() <= DUP_MAX_WG
                 && let Some(tx) = self.dup_tx.get()
-                && let Some(pkt2) = cloak.wrap_v4(frame, seq, true, &mut wrapped)
+                && let Some(pkt2) = cloak.wrap_v4(frame, seq, want_dup, &mut wrapped)
                 && pkt2.len() <= 660
             {
                 let mut item = DupPacket {
@@ -218,8 +279,14 @@ impl Vpn {
                 match s.sock.recv(&mut raw) {
                     Ok(mut n) => {
                         let slice: &[u8] = if let Some(cloak) = &s.cloak {
+                            let prev_rescued = dedup.rescued();
                             match cloak.unwrap_v4(&mut raw[..n], &mut dedup) {
-                                Some(inner) => inner,
+                                Some(inner) => {
+                                    if dedup.rescued() != prev_rescued {
+                                        s.rescued.fetch_add(1, Relaxed);
+                                    }
+                                    inner
+                                }
                                 None => continue,
                             }
                         } else {
@@ -261,12 +328,15 @@ impl Vpn {
                     Err(e)
                         if matches!(
                             e.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionReset
                         ) =>
                     {
                         ()
                     }
-                    Err(_) => thread::sleep(Duration::from_millis(100)),
+                    Err(_) => thread::sleep(Duration::from_millis(2)),
                 }
                 if tick.elapsed() >= Duration::from_millis(200) {
                     let timer_res = s.tun.lock().unwrap().update_timers(&mut plain);
@@ -298,10 +368,10 @@ pub fn verify(s: &Arc<Vpn>, mut data: impl FnMut(&mut [u8]) + Send + 'static) ->
         }
     });
     let mut out = [0; 512];
-    for _ in 0..4 {
+    for wait_ms in [400u64, 700, 1000, 1200] {
         let start = Instant::now();
         s.send(&request, &mut out)?;
-        if b.recv_timeout(Duration::from_millis(1200)).is_ok() {
+        if b.recv_timeout(Duration::from_millis(wait_ms)).is_ok() {
             return Ok(start.elapsed().as_millis());
         }
     }
@@ -375,4 +445,27 @@ pub fn ping_via_temp(server: &Server, use_cloak: bool, dst: [u8; 4]) -> io::Resu
     }
     samples.sort_unstable();
     Ok((samples[samples.len() / 2], cloaked))
+}
+
+#[test]
+fn udp_socket_buffers_enlarged() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tune_udp_socket(&sock);
+    let mut rcv: i32 = 0;
+    let mut snd: i32 = 0;
+    let mut rlen: i32 = 4;
+    let mut slen: i32 = 4;
+    unsafe {
+        let raw = sock.as_raw_socket() as usize;
+        assert_eq!(
+            getsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&mut rcv as *mut i32).cast(), &mut rlen),
+            0
+        );
+        assert_eq!(
+            getsockopt(raw, SOL_SOCKET, SO_SNDBUF, (&mut snd as *mut i32).cast(), &mut slen),
+            0
+        );
+    }
+    assert!(rcv >= UDP_SOCK_BUF, "expected SO_RCVBUF >= 2MB, got {rcv}");
+    assert!(snd >= UDP_SOCK_BUF, "expected SO_SNDBUF >= 2MB, got {snd}");
 }
